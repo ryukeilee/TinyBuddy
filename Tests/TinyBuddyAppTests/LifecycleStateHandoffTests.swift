@@ -380,12 +380,10 @@ final class LifecycleStateHandoffTests: XCTestCase {
         // The handover boot request is the last thing the process does.
         let takeover = try XCTUnwrap(terminate.range(of: "requestLaunchdTakeover()"))
         XCTAssertGreaterThan(takeover.lowerBound, relinquish.lowerBound)
-        // A handover is not a quit: the open session must stay in the journal
-        // for the launchd-spawned instance instead of being finalized as an app
-        // termination.
-        XCTAssertTrue(
-            terminate.contains("if !isPerformingReset && !isResidencyHandoverPending {")
-        )
+        // A handover must still finalize and flush: `reconcileOnLoad` closes any
+        // surviving open session as a crash recovery, and a skipped flush would
+        // leave a failed takeover presenting "focusing" with no live process.
+        XCTAssertTrue(terminate.contains("if !isPerformingReset {"))
     }
 
     /// Registration and repair happen in the deferred-startup phase, through the
@@ -416,6 +414,34 @@ final class LifecycleStateHandoffTests: XCTestCase {
         XCTAssertTrue(deferred.contains("if shouldReconcileLaunchAtLoginIntent {"))
         XCTAssertTrue(app.contains("private var shouldReconcileLaunchAtLoginIntent: Bool"))
         XCTAssertTrue(app.contains("self.shouldReconcileLaunchAtLoginIntent else { return }"))
+    }
+
+    /// Turning residency on from settings must take effect in the running
+    /// session, after the coalesced intent write has landed.
+    func testEnablingResidencyFromSettingsRequestsAHandover() throws {
+        let app = try appSource()
+        let handler = try methodBlock(
+            named: "private func handleLaunchAtLoginChangeRequested(enabled: Bool)",
+            next: "func applicationWillTerminate",
+            in: app
+        )
+        let propose = try XCTUnwrap(handler.range(of: "proposeLaunchAtLoginChange(enabled)"))
+        let request = try XCTUnwrap(
+            handler.range(of: "scheduleResidencyHandoverAfterIntentPersists()")
+        )
+        XCTAssertGreaterThan(request.lowerBound, propose.lowerBound)
+        XCTAssertTrue(handler.contains("if enabled {"))
+
+        let scheduler = try methodBlock(
+            named: "private func scheduleResidencyHandoverAfterIntentPersists()",
+            next: "private func handleLaunchAtLoginChangeRequested",
+            in: app
+        )
+        // Wait for the 0.3 s coalesced config write before terminating.
+        XCTAssertTrue(scheduler.contains("asyncAfter"))
+        XCTAssertTrue(scheduler.contains("requestResidencyHandoverIfNeeded()"))
+        XCTAssertTrue(scheduler.contains("!self.isTerminating"))
+        XCTAssertTrue(scheduler.contains("!self.isPerformingReset"))
     }
 
     private func controllerSource() throws -> String {

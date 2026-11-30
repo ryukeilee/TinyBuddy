@@ -376,9 +376,12 @@ final class TinyBuddyResidentAgentController {
         }
 
         guard intentEnabled else {
+            // The intent is off, so nothing is registered by us: only claim the
+            // path when the system still reports an active registration,
+            // otherwise the record would assert a job that does not exist.
             persistRegistration(
                 status: currentStatus,
-                bundlePath: currentBundlePath,
+                bundlePath: currentStatus == .enabled ? currentBundlePath : nil,
                 dataSourceState: currentStatus == .enabled ? .healthy : .degraded
             )
             return .skippedIntentDisabled

@@ -274,6 +274,42 @@ final class TinyBuddyResidentAgentPolicyTests: XCTestCase {
         XCTAssertFalse(TinyBuddyResidentAgentPolicy.clearsRestartWindow(for: .watchdog))
     }
 
+    // MARK: - Plist contract
+
+    /// The policy's exit semantics are only meaningful if the shipped job
+    /// actually declares them, so the plist is asserted rather than described.
+    func testShippedLaunchAgentMatchesThePolicyContract() throws {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistURL = repository.appendingPathComponent(
+            "Resources/TinyBuddyApp/LaunchAgents/\(TinyBuddyResidentAgentPolicy.plistName)"
+        )
+        let data = try Data(contentsOf: plistURL)
+        let plist = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+
+        // `SMAppService.agent(plistName:)` requires the plist's Label to match
+        // its file name.
+        XCTAssertEqual(plist["Label"] as? String, TinyBuddyResidentAgentPolicy.label)
+        // Relative to the .app bundle root, so the same plist resolves from
+        // DerivedData and /Applications.
+        XCTAssertEqual(plist["BundleProgram"] as? String, "Contents/MacOS/TinyBuddy")
+        XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
+        XCTAssertEqual(plist["ThrottleInterval"] as? Int, 10)
+        // The whole crash-vs-quit contract: a non-zero exit is revived, exit 0
+        // is not.
+        let keepAlive = try XCTUnwrap(plist["KeepAlive"] as? [String: Any])
+        XCTAssertEqual(keepAlive["SuccessfulExit"] as? Bool, false)
+        XCTAssertEqual(keepAlive.count, 1)
+        // No polling fallback and no system-sleep prevention.
+        XCTAssertNil(plist["StartInterval"])
+        XCTAssertNil(plist["StartCalendarInterval"])
+        XCTAssertNil(plist["KeepAlive"] as? Bool)
+    }
+
     // MARK: - Launch source
 
     func testLaunchSourceComesFromTheJobLabel() {

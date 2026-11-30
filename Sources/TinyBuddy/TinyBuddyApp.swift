@@ -607,8 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///    guard. The guard is evaluated before any expensive startup work so a
     ///    crash loop stops on the first launch that exceeds the budget instead
     ///    of starting Git subprocesses and timers again.
-    /// 3. Migrate away from the legacy `SMAppService.mainApp` login item and
-    ///    start the heartbeat/day-boundary checkpoints.
+    /// 3. Start the heartbeat and day-boundary checkpoints.
     ///
     /// A tripped guard records `residencyBlocked` and exits 0, so launchd's
     /// `KeepAlive = { SuccessfulExit = false }` policy stops restarting the
@@ -630,7 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // quit. Exit 0 so launchd does not revive the loop.
             residentAgentController.recordTermination(cause: .crashLoopHalted)
             residentActivityHandle.end()
-            Darwin.exit(TinyBuddyResidentAgentPolicy.exitStatus(for: .graceful))
+            Darwin.exit(TinyBuddyResidentAgentPolicy.exitStatus(for: .crashLoopHalted))
         }
     }
 
@@ -1455,10 +1454,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // session journal write is atomic and immediate. During a reset the
         // session journal has already been removed and the engine must not
         // finalize (and thereby recreate) pre-reset sessions.
-        if !isPerformingReset && !isResidencyHandoverPending {
-            // A handover is not a quit: the open session must survive in the
-            // journal so the launchd-spawned instance takes it over, instead of
-            // being finalized as an app termination.
+        if !isPerformingReset {
+            // A handover still finalizes here: `reconcileOnLoad` has no handover
+            // path and would close the journal entry as a crash recovery, and a
+            // skipped flush would leave a failed takeover showing "focusing"
+            // forever. The exit moment is also the honest session end.
             focusSessionBridge?.handleTerminate()
             // The finalize publication is normally delivered through an async
             // main-queue callback that is not guaranteed to run before the
