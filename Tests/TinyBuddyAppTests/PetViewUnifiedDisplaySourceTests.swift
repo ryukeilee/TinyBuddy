@@ -79,12 +79,14 @@ final class PetViewUnifiedDisplaySourceTests: XCTestCase {
 """))
     }
 
-    /// A retained `.stale` presentation renders its numbers through the same
-    /// shared presentation and layout as every other data state: the HUD gates
-    /// the metric panels on `displayLayout.showsMetrics`, so a retained
-    /// snapshot keeps its numbers next to the date it belongs to instead of
-    /// being hidden by a HUD-local stale branch.
-    func testHUDRendersRetainedStaleNumbersThroughSharedLayout() throws {
+    /// The HUD's only rendering decision for metric numbers is the shared
+    /// `displayLayout.showsMetrics`, which the shared layout keeps false for
+    /// `.stale` because the HUD's focus value is partly derived from the
+    /// current clock. The HUD therefore renders no retained stale numbers and
+    /// needs no HUD-local stale branch; its date line still comes from the
+    /// shared presentation under `layout.showsDataDate`. A HUD retained-data
+    /// badge is out of scope and does not exist.
+    func testHUDGatesRetainedStaleNumbersOnSharedLayoutWithoutStaleSpecialCase() throws {
         let source = try petViewSource()
 
         XCTAssertTrue(source.contains("if displayLayout.showsMetrics {"))
@@ -100,10 +102,14 @@ final class PetViewUnifiedDisplaySourceTests: XCTestCase {
             source.contains(#".accessibilityLabel("数据日期：\(dataDateText)")"#)
         )
 
-        // No HUD-local stale branch may suppress the retained numbers or their
-        // date; the state stays owned by the shared presentation. This covers
-        // both a `case .stale` switch arm and a `state == .stale` guard.
+        // No HUD-local stale branch may add or suppress numbers behind the
+        // shared layout's decision. This covers both a `case .stale` switch arm
+        // and a `state == .stale` guard.
         XCTAssertFalse(source.contains(".stale"))
+        // The HUD renders neither a retained-stat cutoff nor a badge of its
+        // own: those stay on the Widget surfaces, where the numbers render.
+        XCTAssertFalse(source.contains("staleCutoffText"))
+        XCTAssertFalse(source.contains("showsRetainedDataBadge"))
     }
 
     private func petViewSource() throws -> String {

@@ -301,10 +301,11 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
         XCTAssertTrue(refreshFailedWithUsableData.message.contains("刷新"))
     }
 
-    /// `.stale` keeps its honest data-quality state while the retained
-    /// snapshot's numbers stay visible next to the cutoff they belong to. The
-    /// state is never promoted to an activity state, and the copy keeps naming
-    /// the numbers as retained data.
+    /// `.stale` keeps its honest data-quality state. The retained snapshot's
+    /// numbers are exposed through `showsRetainedActivityMetrics` only, never
+    /// through the activity flag, so no surface can mistake them for today's
+    /// data; the copy names the content as the last trusted snapshot instead of
+    /// claiming that numbers are rendered.
     func testStalePresentationKeepsHonestStateWhileExposingRetainedNumbers() {
         let retainedWrittenAt = instant("2026-07-18T09:05:00Z")
         let presentation = stalePresentation(
@@ -319,12 +320,13 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
         XCTAssertEqual(presentation.title, "数据已过期")
         XCTAssertEqual(
             presentation.message,
-            "当前快照不属于今天；以下数字来自上次可信快照，刷新完成后会更新。"
+            "当前快照不属于今天；显示的是上次可信快照，刷新完成后会更新。"
         )
         XCTAssertEqual(presentation.action, .rescan)
         XCTAssertEqual(presentation.actionTitle, "刷新数据")
 
-        XCTAssertTrue(presentation.showsActivityMetrics)
+        XCTAssertFalse(presentation.showsActivityMetrics)
+        XCTAssertTrue(presentation.showsRetainedActivityMetrics)
         XCTAssertEqual(presentation.completionCount, 3)
         XCTAssertEqual(presentation.completionCountText, "3")
         XCTAssertEqual(presentation.staleCutoffText, "截至 07-18 09:05")
@@ -339,22 +341,28 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
                     )
                 )
                 let label = "\(size.rawValue)/\(textScale.rawValue)"
-                // The HUD and both Widget sizes render retained numbers; the
-                // accessibility text scale keeps its existing Widget rule of
-                // hiding the metric panels.
-                let expectsMetrics = size == .standard || textScale == .standard
+                // Retained numbers belong to the Widget surfaces, and only at
+                // their standard text scale. The HUD keeps its pre-existing
+                // non-activity layout because its focus value is partly
+                // derived from the current clock.
+                let expectsMetrics = size != .standard && textScale == .standard
                 XCTAssertEqual(layout.showsMetrics, expectsMetrics, label)
-                // The retained-data badge is semantic, so it survives every
-                // size and text scale whenever the cutoff exists.
-                XCTAssertTrue(layout.showsRetainedDataBadge, label)
+                // Numbers and their cutoff are inseparable: the badge renders
+                // exactly where the retained numbers render, and nowhere else.
+                XCTAssertEqual(
+                    layout.showsRetainedDataBadge,
+                    expectsMetrics,
+                    label
+                )
             }
         }
     }
 
     /// The HUD-facing bridge only re-maps the legacy state; it must not carry a
-    /// second copy of the stale copy, and the retained numbers must come from
-    /// the shared presentation because the legacy `.failed` state reports no
-    /// metrics.
+    /// second copy of the stale copy. The retained numbers stay available on
+    /// the shared presentation for the Widget surfaces, while the HUD path is
+    /// pinned to hide them: neither the legacy `.failed` state nor the HUD
+    /// layout reports retained metrics.
     func testHudBridgeCarriesStalePresentationWithoutSeparateCopy() {
         let presentation = stalePresentation(
             activity: retainedActivity(focus: 2, completion: 3),
@@ -372,8 +380,27 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
         XCTAssertEqual(hudPresentation.action, .rescan)
         XCTAssertEqual(hudPresentation.actionTitle, presentation.actionTitle)
 
-        XCTAssertTrue(presentation.showsActivityMetrics)
+        XCTAssertFalse(presentation.showsActivityMetrics)
+        XCTAssertTrue(presentation.showsRetainedActivityMetrics)
         XCTAssertFalse(hudPresentation.state.showsActivityMetrics)
+
+        // A future change must not silently reintroduce clock-driven retained
+        // numbers on the HUD: its layout hides the metrics at every text scale,
+        // and therefore hides the cutoff badge as well.
+        for textScale in TinyBuddyDisplayTextScale.allCases {
+            let hudLayout = TinyBuddyDisplayLayout(
+                presentation: presentation,
+                environment: TinyBuddyDisplayEnvironment(
+                    size: .standard,
+                    textScale: textScale
+                )
+            )
+            XCTAssertFalse(hudLayout.showsMetrics, textScale.rawValue)
+            XCTAssertFalse(
+                hudLayout.showsRetainedDataBadge,
+                textScale.rawValue
+            )
+        }
     }
 
     /// The cutoff is a property of the retained snapshot, never of the clock:
@@ -393,7 +420,8 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
             retainedDataWrittenAt: instant("2026-07-19T09:05:00Z")
         )
         XCTAssertEqual(nextDayWrite.staleCutoffText, "截至 07-18")
-        XCTAssertTrue(nextDayWrite.showsActivityMetrics)
+        XCTAssertTrue(nextDayWrite.showsRetainedActivityMetrics)
+        XCTAssertFalse(nextDayWrite.showsActivityMetrics)
 
         // A snapshot that is not today keeps the day-only form even when the
         // caller passes the current instant as the write time.
@@ -404,7 +432,8 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
         )
         XCTAssertEqual(notToday.state, .stale)
         XCTAssertEqual(notToday.staleCutoffText, "截至 01-02")
-        XCTAssertTrue(notToday.showsActivityMetrics)
+        XCTAssertTrue(notToday.showsRetainedActivityMetrics)
+        XCTAssertFalse(notToday.showsActivityMetrics)
     }
 
     /// `.loading` has no usable snapshot at all, so it must not render numbers
@@ -431,6 +460,7 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
         XCTAssertNil(presentation.action)
         XCTAssertNil(presentation.actionTitle)
         XCTAssertFalse(presentation.showsActivityMetrics)
+        XCTAssertFalse(presentation.showsRetainedActivityMetrics)
         XCTAssertNil(presentation.staleCutoffText)
 
         for size in TinyBuddyDisplayLayoutSize.allCases {
