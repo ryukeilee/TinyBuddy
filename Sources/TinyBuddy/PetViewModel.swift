@@ -854,12 +854,13 @@ final class PetViewModel: ObservableObject {
     }
 
     private func refreshResidentDataFreshnessSummary() {
-        guard let assessment = latestResidentDataFreshnessAssessment else {
+        guard let checkpointAssessment = latestResidentDataFreshnessAssessment else {
             if residentDataFreshnessSummary != nil {
                 residentDataFreshnessSummary = nil
             }
             return
         }
+        let existingRecord = residencyRecordStore.loadRecord()
         let currentDayIdentifier = timeEnvironment.capture()?.dayIdentifier
         let committedSnapshot = combinedSnapshotStore.readValidated().snapshot
         let hasCurrentDaySnapshot = currentDayIdentifier.map { dayIdentifier in
@@ -868,13 +869,58 @@ final class PetViewModel: ObservableObject {
         let committedRevision = hasCurrentDaySnapshot
             ? committedSnapshot.flatMap { Int(exactly: $0.revision) }
             : nil
-        let revalidatedAssessment = TinyBuddyResidentDataFreshnessPolicy.revalidatingSnapshotPresence(
-            assessment,
-            hasCurrentDaySnapshot: hasCurrentDaySnapshot,
-            committedRevision: committedRevision
-        )
+
+        // The verdict is re-derived from the live sources whenever it is
+        // republished instead of replaying the checkpoint's snapshot. A
+        // checkpoint is announced *before* the refresh it asks for, so replaying
+        // it would keep announcing "no snapshot for today" (and a frozen refresh
+        // age) for the rest of the day. The throttle comes from the checkpoint's
+        // own budget so this never re-derives — or changes — the throttling
+        // policy.
+        let assessment: TinyBuddyResidentDataFreshnessAssessment
+        if let currentDayIdentifier,
+           TinyBuddyTimeContext.isValidDayIdentifier(currentDayIdentifier) {
+            let status = refreshStatusStore.load()
+            let lastSuccessfulRefreshAt = status?.outcome == .succeeded || status?.outcome == .partial
+                ? status?.refreshedAt
+                : nil
+            assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+                TinyBuddyResidentDataFreshnessInput(
+                    now: dateProvider(),
+                    dayIdentifier: currentDayIdentifier,
+                    lastSuccessfulRefreshAt: lastSuccessfulRefreshAt,
+                    currentThrottleInterval: checkpointAssessment.freshnessBudget
+                        / TinyBuddyResidentDataFreshnessPolicy.freshnessBudgetMultiplier,
+                    committedDayIdentifier: committedSnapshot?.dayIdentifier,
+                    committedRevision: committedRevision,
+                    lastBoundaryCheckAt: existingRecord?.lastBoundaryCheckAt
+                )
+            )
+        } else {
+            assessment = TinyBuddyResidentDataFreshnessPolicy.revalidatingSnapshotPresence(
+                checkpointAssessment,
+                hasCurrentDaySnapshot: hasCurrentDaySnapshot,
+                committedRevision: committedRevision
+            )
+        }
+
+        // The persisted verdict has to agree with the summary, otherwise a
+        // rollover commit would leave `dataSourceState` reporting yesterday's
+        // problem for a whole fresh day. Terminal latches stay owned by their
+        // own paths (`residencyState(for:preserving:)`).
+        if var record = existingRecord {
+            let nextState = TinyBuddyResidentDataFreshnessPolicy.residencyState(
+                for: assessment.state,
+                preserving: record.dataSourceState
+            )
+            if nextState != record.dataSourceState {
+                record.dataSourceState = nextState
+                _ = residencyRecordStore.save(record)
+            }
+        }
+
         let nextSummary = TinyBuddyResidentDataFreshnessPolicy.diagnosticSummary(
-            for: revalidatedAssessment,
+            for: assessment,
             residency: residencyRecordStore.loadRecord()
         )
         if residentDataFreshnessSummary != nextSummary {

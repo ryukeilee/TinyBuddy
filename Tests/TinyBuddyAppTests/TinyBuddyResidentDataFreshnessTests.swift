@@ -61,6 +61,17 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
         )
         let handledAt = harness.clock.now.addingTimeInterval(300)
         harness.clock.set(handledAt)
+        // A successful refresh inside the budget is what makes today's committed
+        // snapshot trustworthy; the published verdict is re-derived from these
+        // live facts rather than replayed from the checkpoint.
+        harness.refreshStatusStore.save(
+            GitActivityRefreshStatus(
+                refreshedAt: handledAt.addingTimeInterval(-30),
+                trigger: .timer,
+                outcome: .succeeded,
+                diagnostic: nil
+            )
+        )
         // The assessment's clock is deliberately unrelated to the handling
         // clock; the residency timestamp must come from the injected provider.
         let assessment = makeAssessment(
@@ -177,6 +188,9 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
         let harness = makeHarness(seedRecord: makeResidencyRecord(state: .healthy))
         defer { harness.cleanup() }
 
+        // No committed snapshot for today: the freshness verdict is blocked, but
+        // the residency `.blocked` latch belongs to the crash-loop guard, so the
+        // record must show `degraded` rather than inheriting the latch.
         await postCheckpoint(
             makeCheckpoint(
                 trigger: .wake,
@@ -191,6 +205,31 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
             .degraded
         )
 
+        // Today's snapshot commits and a successful refresh lands inside the
+        // budget, so the same record has to recover to `healthy`.
+        let todaySnapshot = TinyBuddySnapshot(
+            status: harness.viewModel.status,
+            stats: DailyStats(
+                dayIdentifier: harness.dayIdentifier,
+                focusCount: 0,
+                completionCount: 0
+            )
+        )
+        XCTAssertTrue(
+            harness.combinedSnapshotStore.updateActivitySlice(
+                GitTodayActivitySnapshot(focusBlockCount: 0, commitCount: 1),
+                activityRevision: 1,
+                fallbackSnapshot: todaySnapshot
+            ).didPersist
+        )
+        harness.refreshStatusStore.save(
+            GitActivityRefreshStatus(
+                refreshedAt: harness.clock.now.addingTimeInterval(-30),
+                trigger: .timer,
+                outcome: .succeeded,
+                diagnostic: nil
+            )
+        )
         await postCheckpoint(
             makeCheckpoint(
                 trigger: .wake,
@@ -448,10 +487,19 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
         )
         XCTAssertTrue(update.didPersist)
         let committedToday = try XCTUnwrap(update.snapshot)
+        // A real rollover refresh succeeded before the commit notification, so
+        // the republished verdict must describe a fresh, committed day.
+        harness.refreshStatusStore.save(
+            GitActivityRefreshStatus(
+                refreshedAt: today,
+                trigger: .timeEnvironmentChanged,
+                outcome: .succeeded,
+                diagnostic: nil
+            )
+        )
         await postCommittedSnapshot(to: harness, generation: 1, sequence: 1)
 
         let summary = try XCTUnwrap(harness.viewModel.residentDataFreshnessSummary)
-        XCTAssertTrue(summary.contains("数据源 降级"))
         XCTAssertTrue(summary.contains("今日快照已提交 rev \(Int(committedToday.revision))"))
         XCTAssertFalse(summary.contains("数据源 阻断"))
         XCTAssertFalse(summary.contains("今日快照缺失"))
@@ -461,6 +509,53 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
         XCTAssertEqual(record.lastCommittedDayIdentifier, harness.dayIdentifier)
         XCTAssertEqual(record.lastCommittedRevision, Int(committedToday.revision))
         XCTAssertEqual(record.lastBoundaryCheckAt, today)
+        // The persisted verdict must move with the fresh day instead of
+        // reporting yesterday's rollover problem until the next checkpoint.
+        XCTAssertEqual(record.dataSourceState, .healthy)
+        XCTAssertTrue(summary.contains("数据源 健康"))
+    }
+
+    func testRolloverCommitWithoutASuccessfulRefreshStaysDegraded() async throws {
+        let yesterday = makeDate(year: 2026, month: 7, day: 3, hour: 23, minute: 59)
+        let harness = makeHarness(now: yesterday)
+        defer { harness.cleanup() }
+        let today = makeDate(year: 2026, month: 7, day: 4, hour: 0, minute: 1)
+        harness.clock.set(today)
+        await postCheckpoint(
+            makeCheckpoint(
+                trigger: .wake,
+                state: .blocked,
+                dayIdentifier: harness.dayIdentifier,
+                to: harness
+            ),
+            to: harness
+        )
+
+        let todaySnapshot = TinyBuddySnapshot(
+            status: harness.viewModel.status,
+            stats: DailyStats(
+                dayIdentifier: harness.dayIdentifier,
+                focusCount: 0,
+                completionCount: 0
+            )
+        )
+        XCTAssertTrue(
+            harness.combinedSnapshotStore.updateActivitySlice(
+                GitTodayActivitySnapshot(focusBlockCount: 0, commitCount: 1),
+                activityRevision: 1,
+                fallbackSnapshot: todaySnapshot
+            ).didPersist
+        )
+        await postCommittedSnapshot(to: harness, generation: 1, sequence: 1)
+
+        // Committed for today, but no successful refresh is on record, so the
+        // data cannot be vouched for: degraded, never silently healthy.
+        let summary = try XCTUnwrap(harness.viewModel.residentDataFreshnessSummary)
+        XCTAssertTrue(summary.contains("数据源 降级"))
+        XCTAssertTrue(summary.contains("无成功刷新记录"))
+        XCTAssertFalse(summary.contains("今日快照缺失"))
+        XCTAssertFalse(summary.contains("/"))
+        let record = try XCTUnwrap(harness.residencyRecordStore.loadRecord())
         XCTAssertEqual(record.dataSourceState, .degraded)
     }
 
