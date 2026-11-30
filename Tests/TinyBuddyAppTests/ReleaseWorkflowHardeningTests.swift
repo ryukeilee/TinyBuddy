@@ -618,6 +618,52 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
         )
     }
 
+    func testLocalInstallDistinguishesADisabledStartAtLoginIntentFromAnUnreadableOne() throws {
+        let script = try localInstallScript()
+        let function = try XCTUnwrap(shellFunction(named: "residency_intent_state", in: script))
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyResidencyIntentTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+
+        func state(intent: Bool?) throws -> String {
+            let preferences = temporaryDirectory
+                .appendingPathComponent("group-\(UUID().uuidString).plist")
+            var payload: [String: Any] = [:]
+            if let intent {
+                payload["tinybuddy.appConfig.payload.v1"] = ["launchAtLoginEnabled": intent]
+            }
+            try writePropertyList(payload, to: preferences)
+            let result = try runBash("""
+            set -uo pipefail
+            PLIST_BUDDY_BIN=/usr/libexec/PlistBuddy
+            APP_GROUP_PREFERENCES_PLIST=\(shellQuote(preferences.path))
+            \(function)
+            residency_intent_state
+            """)
+            XCTAssertEqual(result.exitCode, 0, result.standardError)
+            return result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        XCTAssertEqual(try state(intent: true), "enabled")
+        XCTAssertEqual(try state(intent: false), "disabled")
+        XCTAssertEqual(try state(intent: nil), "unavailable")
+
+        let missingResult = try runBash("""
+        set -uo pipefail
+        PLIST_BUDDY_BIN=/usr/libexec/PlistBuddy
+        APP_GROUP_PREFERENCES_PLIST=\(shellQuote(temporaryDirectory.appendingPathComponent("absent.plist").path))
+        \(function)
+        residency_intent_state
+        """)
+        XCTAssertEqual(
+            missingResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines),
+            "unavailable"
+        )
+        // The install gate warns only for an explicit "off" and fails closed otherwise.
+        XCTAssertTrue(script.contains("fail \"resident agent 未就绪"))
+        XCTAssertTrue(script.contains("跳过 resident agent 运行断言"))
+        XCTAssertTrue(script.contains("无法确认「启动时登录」意图"))
+    }
+
     func testPreflightAcceptsOnlyTheResidentAgentLaunchItemThatTargetsTheCanonicalInstall() throws {
         let script = try buildAndRunScript()
         let functions = try ["canonical_filesystem_path", "verify_resident_agent_launch_item"]
@@ -890,6 +936,15 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
         return try XCTUnwrap(children.first(where: {
             (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         }))
+    }
+
+    private func localInstallScript() throws -> String {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("script/tb-install.sh")
+        return try String(contentsOf: url, encoding: .utf8)
     }
 
     private func buildAndRunScript() throws -> String {

@@ -25,6 +25,13 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertTrue(result.error.contains("one mode is required"))
     }
 
+    func testScriptRejectsANonExecutableVerifierPath() throws {
+        let result = try runScript(arguments: ["--status", "--verifier", "/tmp/not-a-verifier"])
+
+        XCTAssertEqual(result.exitCode, 2)
+        XCTAssertTrue(result.error.contains("--verifier is not executable"))
+    }
+
     func testScriptRejectsTwoModesInsteadOfSilentlyUpgradingToTheLastOne() throws {
         let result = try runScript(arguments: ["--status", "--restart-check"])
 
@@ -215,6 +222,19 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertTrue(result.standardOutput.contains("data_source=healthy"))
     }
 
+    func testResidencyRecordAssertionReportsTheRegisteredBundleNameOnly() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let preferences = try makePreferences(
+            record: residencyRecord(heartbeatOffset: -10, registeredBundlePath: bundle.path),
+            in: bundle.deletingLastPathComponent()
+        )
+        let result = try runChecks("verify_residency_record", appBundle: bundle, preferences: preferences)
+
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        XCTAssertTrue(result.standardOutput.contains("registered_bundle=TinyBuddy.app"))
+        XCTAssertFalse(result.standardOutput.contains(bundle.path), result.standardOutput)
+    }
+
     func testResidencyRecordAssertionRejectsAStaleHeartbeat() throws {
         let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
         let preferences = try makePreferences(
@@ -273,6 +293,8 @@ final class ResidencyVerificationScriptTests: XCTestCase {
 
         XCTAssertEqual(result.exitCode, 1)
         XCTAssertTrue(result.standardError.contains("reason=registered-bundle-mismatch"))
+        XCTAssertTrue(result.standardError.contains("recorded_bundle_parent=elsewhere"))
+        XCTAssertFalse(result.standardError.contains("/tmp/elsewhere"), result.standardError)
     }
 
     // MARK: - Log evidence
@@ -427,7 +449,9 @@ final class ResidencyVerificationScriptTests: XCTestCase {
             .joined(separator: "\n")
         let result = try runBash("""
         set -uo pipefail
-        PS_BIN=/bin/ps
+        # A failing ps must not abort the mode silently: the sampling loop keeps
+        # going and reports executable=unknown.
+        PS_BIN=/usr/bin/false
         APP_BUNDLE=/Applications/TinyBuddy.app
         PROBE_BINARY=/bin/true
         SAMPLES_FILE=""
@@ -449,6 +473,7 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertFalse(result.standardOutput.contains("999999"), result.standardOutput)
         XCTAssertTrue(result.standardOutput.contains("IDLE_POWER pass"))
         XCTAssertTrue(result.standardOutput.contains("IDLE_POWER measured"))
+        XCTAssertTrue(result.standardOutput.contains("executable=unknown"))
     }
 
     func testIdlePowerSummaryRejectsARelaunchInsideTheWindow() throws {

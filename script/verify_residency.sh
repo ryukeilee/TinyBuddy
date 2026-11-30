@@ -457,7 +457,7 @@ verify_residency_record() {
   if [ -n "$registered_bundle" ] && ! same_path "$registered_bundle" "$APP_BUNDLE"; then
     # Only the bundle name is reported: a recorded bundle path can point into a
     # DerivedData directory that contains the user's home directory.
-    echo "RESIDENCY record=failed reason=registered-bundle-mismatch recorded_bundle=$(basename "$registered_bundle") expected_bundle=$(basename "$APP_BUNDLE")" >&2
+    echo "RESIDENCY record=failed reason=registered-bundle-mismatch recorded_bundle=$(basename "$registered_bundle") recorded_bundle_parent=$(basename "$(dirname "$registered_bundle")") expected_bundle=$(basename "$APP_BUNDLE")" >&2
     return 1
   fi
   if ! heartbeat_epoch="$(epoch_from_record_date "$heartbeat")"; then
@@ -475,8 +475,14 @@ verify_residency_record() {
   fi
 
   # `registeredBundlePath` is optional in the record, so an absent value is
-  # reported instead of silently narrowing the evidence to the launchd job.
-  echo "RESIDENCY record=ok launch_source=${launch_source:-absent} data_source=$data_source heartbeat_age_seconds=$age launch_count=${launch_count:-0} registered_bundle=${registered_bundle:+$(basename "$registered_bundle")}${registered_bundle:-absent}"
+  # reported instead of silently narrowing the evidence to the launchd job. Only
+  # the bundle name is printed: the recorded path can live in a DerivedData
+  # directory under the user's home.
+  local registered_bundle_name="absent"
+  if [ -n "$registered_bundle" ]; then
+    registered_bundle_name="$(basename "$registered_bundle")"
+  fi
+  echo "RESIDENCY record=ok launch_source=${launch_source:-absent} data_source=$data_source heartbeat_age_seconds=$age launch_count=${launch_count:-0} registered_bundle=$registered_bundle_name"
 }
 
 resolve_snapshot_verifier() {
@@ -597,7 +603,8 @@ running_pid_for_bundle() {
   local command
 
   for candidate in $("$PGREP_BIN" -x "$APP_NAME" 2>/dev/null || true); do
-    command="$("$PS_BIN" -p "$candidate" -o comm= 2>/dev/null | tr -d ' ')"
+    command="$("$PS_BIN" -p "$candidate" -o comm= 2>/dev/null \
+      | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
     [ -n "$command" ] || continue
     if same_path "$command" "$APP_EXECUTABLE"; then
       printf '%s\n' "$candidate"
@@ -809,7 +816,8 @@ resolve_idle_power_pid() {
   description="$(launchd_job_print 2>/dev/null || true)"
   pid="$(launchd_job_field "$description" pid)"
   if is_positive_integer "${pid:-}"; then
-    command="$("$PS_BIN" -p "$pid" -o comm= 2>/dev/null | tr -d ' ')"
+    command="$("$PS_BIN" -p "$pid" -o comm= 2>/dev/null \
+      | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
     if [ -n "$command" ]; then
       printf '%s\n' "$pid"
       return 0
@@ -912,7 +920,10 @@ run_idle_power() {
     echo "IDLE_POWER failed reason=no-running-$APP_NAME-process" >&2
     return 1
   }
-  executable="$("$PS_BIN" -p "$pid" -o comm= 2>/dev/null | tr -d ' ')"
+  # A PID that exits between resolution and sampling must not abort the mode
+  # without a diagnostic, so this read is failure-tolerant.
+  executable="$("$PS_BIN" -p "$pid" -o comm= 2>/dev/null \
+    | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
   build_probe || return 1
   SAMPLES_FILE="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/tinybuddy-residency-idle.XXXXXX")"
   printf 'elapsed_seconds,cpu_time_ns,interrupt_wakeups,idle_wakeups\n' >"$SAMPLES_FILE"
@@ -980,6 +991,7 @@ while [ "$#" -gt 0 ]; do
     --verifier)
       shift
       [ "$#" -gt 0 ] || usage_error "--verifier requires a path"
+      [ -x "$1" ] || usage_error "--verifier is not executable: $1"
       RELEASE_VERIFIER_BINARY="$1"
       ;;
     --help|-h)

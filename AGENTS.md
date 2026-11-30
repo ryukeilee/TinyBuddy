@@ -126,7 +126,8 @@ The `GitActivityRefreshCoordinator` serializes manual, timer, wake, repository-c
   snapshot: it carries schema version, instance role, launch source and time,
   the committed day identifier and revision, heartbeat and boundary stamps, the
   registration status, the registered bundle path (a bundle path is the only
-  path it may hold), bounded launch bookkeeping, and the data-source state. It
+  path it may hold), bounded launch bookkeeping including the supervision
+  handover stamp, and the data-source state. It
   never carries repository paths or project names and is written only by the
   primary app instance.
 - Residency never requests an idle-sleep assertion and does not keep the Mac

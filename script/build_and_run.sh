@@ -2528,7 +2528,7 @@ verify_resident_agent_launch_item() {
     argument="$(printf '%s' "$argument" \
       | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     case "$argument" in
-      *.app/*)
+      *.app|*.app/*|*/"$APP_NAME")
         if [ "$(canonical_filesystem_path "$argument")" != "$expected_executable" ]; then
           echo "resident agent launch item points at another executable: $argument" >&2
           return 1

@@ -394,20 +394,36 @@ while [ "$resident_attempt" -lt "$resident_wait_iterations" ]; do
   sleep 0.5
 done
 # 应用只在「启动时登录」意图开启时才注册常驻 agent，因此意图关闭是文档化的
-# 前置条件，不是安装失败：这里给出警告而不是回滚一个本来可用的安装。
-residency_intent_enabled() {
+# 前置条件，不是安装失败：显式关闭时给出警告而不是回滚一个本来可用的安装。
+# 读不到意图（配置尚未写出 / 存储不可用）不算关闭，仍然 fail closed。
+residency_intent_state() {
   local value
-  [ -f "$APP_GROUP_PREFERENCES_PLIST" ] || return 1
+  if [ ! -f "$APP_GROUP_PREFERENCES_PLIST" ]; then
+    printf 'unavailable\n'
+    return 0
+  fi
   value="$("$PLIST_BUDDY_BIN" -c 'Print :tinybuddy.appConfig.payload.v1:launchAtLoginEnabled' \
     "$APP_GROUP_PREFERENCES_PLIST" 2>/dev/null || true)"
-  [ "$value" = "true" ] || [ "$value" = "1" ]
+  case "$value" in
+    true|1) printf 'enabled\n' ;;
+    false|0) printf 'disabled\n' ;;
+    *) printf 'unavailable\n' ;;
+  esac
 }
 if [ "$resident_verified" -eq 1 ]; then
   ok "resident agent 运行中: pid=$resident_pid program=$resident_program"
-elif residency_intent_enabled; then
-  fail "resident agent 未就绪: state=${resident_state:-absent} pid=${resident_pid:-absent} program=${resident_program:-absent}"
 else
-  printf '[tb] WARNING: 启动时登录未启用（launchAtLoginEnabled=0），跳过 resident agent 运行断言；在 App 内启用后再验证\n' >&2
+  case "$(residency_intent_state)" in
+    disabled)
+      printf '[tb] WARNING: 启动时登录未启用（launchAtLoginEnabled=0），跳过 resident agent 运行断言；在 App 内启用后再验证\n' >&2
+      ;;
+    enabled)
+      fail "resident agent 未就绪: state=${resident_state:-absent} pid=${resident_pid:-absent} program=${resident_program:-absent}"
+      ;;
+    *)
+      fail "无法确认「启动时登录」意图（launchAtLoginEnabled 不可读），无法断言 resident agent: state=${resident_state:-absent} pid=${resident_pid:-absent} program=${resident_program:-absent}"
+      ;;
+  esac
 fi
 
 INSTALL_COMMITTED=1
