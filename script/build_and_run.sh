@@ -3406,8 +3406,8 @@ case "$MODE" in
     open_app
     sleep 1
     pgrep -x "$APP_NAME" >/dev/null
-    check_widget_runtime_source_match fail
     verify_resident_agent_contract "$APP_BUNDLE"
+    check_widget_runtime_source_match fail
     ;;
 
   --regression-gate|regression-gate)
