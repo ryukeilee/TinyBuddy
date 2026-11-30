@@ -261,7 +261,8 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
             "environment-preflight",
             "primary-install",
             "same-version-reinstall",
-            "final-fresh-verification"
+            "final-fresh-verification",
+            "residency-verification"
         ])
         let successEvidence = try onlyChildDirectory(of: successRoot)
         XCTAssertEqual(
@@ -270,7 +271,7 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
         )
         XCTAssertEqual(
             try statusValue("stage_count", in: successEvidence.appendingPathComponent("overall.status")),
-            "7"
+            "8"
         )
         XCTAssertEqual(
             try statusValue("state", in: successEvidence.appendingPathComponent("release-complete")),
@@ -617,6 +618,135 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
         )
     }
 
+    func testPreflightAcceptsOnlyTheResidentAgentLaunchItemThatTargetsTheCanonicalInstall() throws {
+        let script = try buildAndRunScript()
+        let functions = try ["canonical_filesystem_path", "verify_resident_agent_launch_item"]
+            .map { try XCTUnwrap(shellFunction(named: $0, in: script)) }
+            .joined(separator: "\n")
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyResidentLaunchItemTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let installDirectory = temporaryDirectory.appendingPathComponent("Applications")
+        try FileManager.default.createDirectory(at: installDirectory, withIntermediateDirectories: true)
+        let installedApp = installDirectory.appendingPathComponent("TinyBuddy.app")
+        let executable = installedApp.appendingPathComponent("Contents/MacOS/TinyBuddy")
+
+        func verify(_ propertyList: [String: Any]) throws -> (
+            exitCode: Int32,
+            standardOutput: String,
+            standardError: String
+        ) {
+            let launchItem = temporaryDirectory
+                .appendingPathComponent("item-\(UUID().uuidString).plist")
+            try writePropertyList(propertyList, to: launchItem)
+            return try runBash("""
+            set -uo pipefail
+            APP_NAME=TinyBuddy
+            RESIDENT_AGENT_LABEL=com.ryukeili.TinyBuddy.resident
+            INSTALLED_APP=\(shellQuote(installedApp.path))
+            PLIST_BUDDY_BIN=/usr/libexec/PlistBuddy
+            \(functions)
+            verify_resident_agent_launch_item \(shellQuote(launchItem.path))
+            """)
+        }
+
+        let bundleProgramOnly = try verify([
+            "Label": "com.ryukeili.TinyBuddy.resident",
+            "BundleProgram": "Contents/MacOS/TinyBuddy"
+        ])
+        XCTAssertEqual(bundleProgramOnly.exitCode, 0, bundleProgramOnly.standardError)
+        XCTAssertTrue(bundleProgramOnly.standardOutput.contains("resident agent launch item accepted"))
+
+        let canonicalProgram = try verify([
+            "Label": "com.ryukeili.TinyBuddy.resident",
+            "Program": executable.path
+        ])
+        XCTAssertEqual(canonicalProgram.exitCode, 0, canonicalProgram.standardError)
+
+        let foreignProgram = try verify([
+            "Label": "com.ryukeili.TinyBuddy.resident",
+            "Program": "/tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy"
+        ])
+        XCTAssertEqual(foreignProgram.exitCode, 1)
+        XCTAssertTrue(foreignProgram.standardError.contains("points at another executable"))
+
+        let foreignLabel = try verify([
+            "Label": "com.ryukeili.TinyBuddy.legacy",
+            "Program": executable.path
+        ])
+        XCTAssertEqual(foreignLabel.exitCode, 1)
+        XCTAssertTrue(foreignLabel.standardError.contains("would contaminate release acceptance"))
+    }
+
+    func testPreflightAssertsTheResidentAgentJobProgram() throws {
+        let script = try buildAndRunScript()
+        let functions = try [
+            "canonical_filesystem_path",
+            "resident_agent_domain",
+            "resident_agent_job_program",
+            "verify_resident_agent_preflight"
+        ]
+            .map { try XCTUnwrap(shellFunction(named: $0, in: script)) }
+            .joined(separator: "\n")
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyResidentPreflightTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let installedApp = temporaryDirectory.appendingPathComponent("Applications/TinyBuddy.app")
+        let executable = installedApp.appendingPathComponent("Contents/MacOS/TinyBuddy")
+
+        func probe(jobDescription: String?, exitCode: Int) throws -> (
+            exitCode: Int32,
+            standardOutput: String,
+            standardError: String
+        ) {
+            let launchctl = temporaryDirectory
+                .appendingPathComponent("launchctl-\(UUID().uuidString).sh")
+            if let jobDescription {
+                try writeExecutable("""
+                #!/bin/bash
+                cat <<'JOB'
+                \(jobDescription)
+                JOB
+                exit \(exitCode)
+                """, to: launchctl)
+            } else {
+                try writeExecutable("#!/bin/bash\nexit \(exitCode)\n", to: launchctl)
+            }
+            return try runBash("""
+            set -uo pipefail
+            APP_NAME=TinyBuddy
+            RESIDENT_AGENT_LABEL=com.ryukeili.TinyBuddy.resident
+            CURRENT_USER_UID=501
+            INSTALLED_APP=\(shellQuote(installedApp.path))
+            LAUNCHCTL_BIN=\(shellQuote(launchctl.path))
+            \(functions)
+            verify_resident_agent_preflight
+            """)
+        }
+
+        let unloaded = try probe(jobDescription: nil, exitCode: 113)
+        XCTAssertEqual(unloaded.exitCode, 0, unloaded.standardError)
+        XCTAssertTrue(unloaded.standardOutput.contains("resident agent job is not loaded"))
+
+        let canonical = try probe(jobDescription: """
+        \tstate = running
+        \tprogram = \(executable.path)
+        \tpid = 4242
+        """, exitCode: 0)
+        XCTAssertEqual(canonical.exitCode, 0, canonical.standardError)
+        XCTAssertTrue(canonical.standardOutput.contains("points at the canonical install"))
+
+        let foreign = try probe(jobDescription: """
+        \tstate = running
+        \tprogram = /tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy
+        \tpid = 4242
+        """, exitCode: 0)
+        XCTAssertEqual(foreign.exitCode, 1)
+        XCTAssertTrue(foreign.standardError.contains("points at another executable"))
+
+        let programless = try probe(jobDescription: "\tstate = running", exitCode: 0)
+        XCTAssertEqual(programless.exitCode, 1)
+        XCTAssertTrue(programless.standardError.contains("has no program path"))
+    }
+
     private func releasePipelineProbe(
         evidenceFunctions: String,
         pipelineFunctions: String,
@@ -631,7 +761,8 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
             ("verify_release_environment_preflight", "environment-preflight"),
             ("install_release_app", "primary-install"),
             ("install_same_version_release_app", "same-version-reinstall"),
-            ("verify_release_app_fresh", "final-fresh-verification")
+            ("verify_release_app_fresh", "final-fresh-verification"),
+            ("verify_installed_residency", "residency-verification")
         ].map { function, stage in
             let result = function == failingStageFunction ? "return 23" : "return 0"
             return "\(function)() { echo \(stage) >>\"$CALLS_FILE\"; \(result); }"
@@ -770,6 +901,11 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
             return nil
         }
         return String(script[start.lowerBound..<end.lowerBound])
+    }
+
+    private func writeExecutable(_ contents: String, to url: URL) throws {
+        try Data(contents.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
     private func makeTemporaryDirectory(named prefix: String) throws -> URL {

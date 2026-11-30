@@ -94,6 +94,9 @@ APP_BUNDLE=""
 APP_BINARY=""
 BUNDLE_ID="com.ryukeili.TinyBuddy"
 APP_GROUP_ID="group.com.ryukeili.TinyBuddy"
+RESIDENT_AGENT_LABEL="${TINYBUDDY_RESIDENT_AGENT_LABEL:-com.ryukeili.TinyBuddy.resident}"
+RESIDENT_AGENT_PLIST_NAME="com.ryukeili.TinyBuddy.resident.plist"
+RESIDENCY_VERIFIER="${TINYBUDDY_RESIDENCY_VERIFIER:-$ROOT_DIR/script/verify_residency.sh}"
 INSTALL_DIR="${TINYBUDDY_INSTALL_DIR:-/Applications}"
 INSTALLED_APP="$INSTALL_DIR/$APP_NAME.app"
 APP_PREFERENCES_PLIST="${TINYBUDDY_APP_PREFERENCES_PLIST:-$HOME/Library/Containers/$BUNDLE_ID/Data/Library/Preferences/$BUNDLE_ID.plist}"
@@ -2425,11 +2428,20 @@ verify_release_environment_preflight() {
     fi
   done
 
+  # The embedded resident LaunchAgent is the one job this app owns. It is
+  # allowed to exist, but only when it points at the canonical install; any
+  # other TinyBuddy launch item is still contamination.
+  launch_item="$USER_LAUNCH_AGENTS_DIR/$RESIDENT_AGENT_PLIST_NAME"
+  if [ -e "$launch_item" ]; then
+    verify_resident_agent_launch_item "$launch_item" || return $?
+  fi
+
   launch_item="$(find_tinybuddy_launch_item 2>/dev/null || true)"
   if [ -n "$launch_item" ]; then
-    echo "unexpected launch item references TinyBuddy and would contaminate release acceptance: $launch_item" >&2
-    return 1
+    verify_resident_agent_launch_item "$launch_item" || return $?
   fi
+
+  verify_resident_agent_preflight || return $?
 
   user_domain="gui/$(/usr/bin/id -u)/$BUNDLE_ID"
   if "$LAUNCHCTL_BIN" print "$user_domain" >/dev/null 2>&1 \
@@ -2445,6 +2457,109 @@ verify_release_environment_preflight() {
     return 1
   fi
   echo "release install scenario: $scenario"
+}
+
+resident_agent_domain() {
+  printf 'gui/%s/%s\n' "$CURRENT_USER_UID" "$RESIDENT_AGENT_LABEL"
+}
+
+resident_agent_job_program() {
+  local description
+
+  description="$("$LAUNCHCTL_BIN" print "$(resident_agent_domain)" 2>/dev/null || true)"
+  if [ -z "$description" ]; then
+    return 1
+  fi
+  printf '%s\n' "$description" \
+    | /usr/bin/sed -n -E 's/^[[:space:]]*program = (.*)$/\1/p' \
+    | /usr/bin/head -1
+}
+
+# The resident LaunchAgent is the one launchd job the app owns, so preflight
+# must not read it as contamination. It must still prove the job points at the
+# canonical installed executable instead of a build product or a previous
+# install location.
+verify_resident_agent_preflight() {
+  local program
+
+  if ! program="$(resident_agent_job_program)"; then
+    echo "resident agent job is not loaded for this user domain"
+    return 0
+  fi
+  if [ -z "$program" ]; then
+    echo "resident agent job has no program path; refusing release acceptance" >&2
+    return 1
+  fi
+  if [ "$(canonical_filesystem_path "$program")" \
+    != "$(canonical_filesystem_path "$INSTALLED_APP/Contents/MacOS/$APP_NAME")" ]
+  then
+    echo "resident agent job points at another executable: $program" >&2
+    return 1
+  fi
+  echo "resident agent job points at the canonical install: $program"
+}
+
+verify_resident_agent_launch_item() {
+  local launch_item="$1"
+  local label
+  local program
+
+  label="$("$PLIST_BUDDY_BIN" -c 'Print :Label' "$launch_item" 2>/dev/null || true)"
+  if [ "$label" != "$RESIDENT_AGENT_LABEL" ]; then
+    echo "unexpected launch item references TinyBuddy and would contaminate release acceptance: $launch_item" >&2
+    return 1
+  fi
+  program="$("$PLIST_BUDDY_BIN" -c 'Print :Program' "$launch_item" 2>/dev/null || true)"
+  if [ -n "$program" ] \
+    && [ "$(canonical_filesystem_path "$program")" \
+      != "$(canonical_filesystem_path "$INSTALLED_APP/Contents/MacOS/$APP_NAME")" ]
+  then
+    echo "resident agent launch item points at another executable: $program" >&2
+    return 1
+  fi
+  echo "resident agent launch item accepted: $launch_item"
+}
+
+# `script/verify_residency.sh` is the single source of truth for "the installed
+# data source is resident"; this wrapper only passes the paths and binaries the
+# script must use.
+run_residency_status_assertion() {
+  local bundle="$1"
+
+  if [ ! -x "$RESIDENCY_VERIFIER" ]; then
+    echo "residency verifier is missing or not executable: $RESIDENCY_VERIFIER" >&2
+    return 1
+  fi
+  TINYBUDDY_INSTALL_DIR="$INSTALL_DIR" \
+  TINYBUDDY_RESIDENCY_APP="$bundle" \
+  TINYBUDDY_APP_GROUP_PREFERENCES_PLIST="$APP_GROUP_PREFERENCES_PLIST" \
+  TINYBUDDY_RELEASE_VERIFIER_BINARY="${RELEASE_VERIFIER_BINARY:-}" \
+  TINYBUDDY_LAUNCHCTL_BIN="$LAUNCHCTL_BIN" \
+  TINYBUDDY_CODESIGN_BIN="$CODESIGN_BIN" \
+  TINYBUDDY_LOG_BIN="$LOG_BIN" \
+  TINYBUDDY_PS_BIN="$PS_BIN" \
+  TINYBUDDY_CURRENT_USER_UID="$CURRENT_USER_UID" \
+    "$RESIDENCY_VERIFIER" --status || return $?
+}
+
+# Residency is only meaningful for the bundle launchd supervises: a DerivedData
+# build product never owns the job, so the assertion is scoped to the canonical
+# installed bundle and says so instead of silently passing.
+verify_resident_agent_contract() {
+  local bundle="$1"
+
+  if [ "$(canonical_filesystem_path "$bundle")" \
+    != "$(canonical_filesystem_path "$INSTALLED_APP")" ]
+  then
+    echo "residency assertion skipped: not the canonical installed bundle (app=$bundle)"
+    return 0
+  fi
+  echo "asserting the resident data source for $bundle"
+  run_residency_status_assertion "$bundle" || return $?
+}
+
+verify_installed_residency() {
+  verify_resident_agent_contract "$INSTALLED_APP"
 }
 
 install_same_version_release_app() {
@@ -2877,6 +2992,7 @@ verify_release_app() {
     "$RELEASE_VERIFIED_WIDGET_PID" \
     "$WIDGET_EXTENSION_NAME" \
     "$widget_executable" || return $?
+  verify_resident_agent_contract "$INSTALLED_APP" || return $?
   fingerprint="$(release_bundle_fingerprint "$INSTALLED_APP")" || return $?
   echo "verified installed and running release: $INSTALLED_APP ($fingerprint)"
 }
@@ -3076,6 +3192,7 @@ run_release_acceptance_stages() {
   run_release_stage "primary-install" install_release_app || return $?
   run_release_stage "same-version-reinstall" install_same_version_release_app || return $?
   run_release_stage "final-fresh-verification" verify_release_app_fresh || return $?
+  run_release_stage "residency-verification" verify_installed_residency || return $?
 }
 
 run_release_install_stages() {
@@ -3290,6 +3407,7 @@ case "$MODE" in
     sleep 1
     pgrep -x "$APP_NAME" >/dev/null
     check_widget_runtime_source_match fail
+    verify_resident_agent_contract "$APP_BUNDLE"
     ;;
 
   --regression-gate|regression-gate)
