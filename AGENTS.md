@@ -130,6 +130,7 @@ The `GitActivityRefreshCoordinator` serializes manual, timer, wake, repository-c
   awake; data freshness is reported as `healthy`/`degraded`/`blocked` from
   `TinyBuddyResidentDataFreshnessPolicy`.
 
+## Testing & Definition of Done
 
 Tests use XCTest. Add core coverage under `Tests/TinyBuddyCoreTests/` and app-facing coverage under `Tests/TinyBuddyAppTests/`. Name files with the `Tests.swift` suffix and test methods with the `test` prefix. Prefer deterministic dependencies such as isolated `UserDefaults`, fixed calendars, fixed dates, and stubbed process/script inputs. Reusable test helpers (`DeterministicRandom`, `DeterministicScheduler`, `EventTimeline`, `FaultScenario`) live in `Tests/TinyBuddyAppTests/Helpers/`.
 
