@@ -391,6 +391,20 @@ final class LifecycleStateHandoffTests: XCTestCase {
             terminate.contains("!isResidencyHandoverPending"),
             "the handover must not skip the session finalize"
         )
+        // ...and the finalize must actually live behind that guard: during a
+        // reset the journal is removed, so finalizing would recreate sessions.
+        let firstGuard = try XCTUnwrap(terminate.range(of: "if !isPerformingReset {"))
+        let secondGuard = try XCTUnwrap(
+            terminate.range(
+                of: "if !isPerformingReset {",
+                range: firstGuard.upperBound..<terminate.endIndex
+            )
+        )
+        let guardBody = try XCTUnwrap(
+            braceMatchedBody(in: terminate, afterOpenBrace: secondGuard.upperBound)
+        )
+        XCTAssertTrue(guardBody.contains("focusSessionBridge?.handleTerminate()"))
+        XCTAssertTrue(guardBody.contains("flushFinalFocusPublicationForTermination()"))
     }
 
     /// Registration and repair happen in the deferred-startup phase, through the
@@ -438,10 +452,17 @@ final class LifecycleStateHandoffTests: XCTestCase {
         )
         XCTAssertGreaterThan(request.lowerBound, propose.lowerBound)
         XCTAssertTrue(handler.contains("if enabled {"))
-        // Inside the `if enabled {` branch: disabling residency must not hand
-        // over. The catch block bounds the success path.
+        // Inside the `if enabled {` branch, not merely inside the `do` body:
+        // disabling residency must not hand over. The catch block bounds the
+        // success path; the branch bound catches a de-indented call.
         let catchBlock = try XCTUnwrap(handler.range(of: "} catch {"))
         XCTAssertLessThan(request.upperBound, catchBlock.lowerBound)
+        let enabledBranch = try XCTUnwrap(handler.range(of: "if enabled {"))
+        XCTAssertGreaterThan(request.lowerBound, enabledBranch.upperBound)
+        XCTAssertFalse(
+            handler[enabledBranch.upperBound..<request.lowerBound].contains("}"),
+            "the handover request must stay inside the `if enabled {` branch"
+        )
 
         let scheduler = try methodBlock(
             named: "private func scheduleResidencyHandoverAfterIntentPersists()",
@@ -453,6 +474,29 @@ final class LifecycleStateHandoffTests: XCTestCase {
         XCTAssertTrue(scheduler.contains("requestResidencyHandoverIfNeeded()"))
         XCTAssertTrue(scheduler.contains("!self.isTerminating"))
         XCTAssertTrue(scheduler.contains("!self.isPerformingReset"))
+    }
+
+    /// The body of a `{ ... }` block, given the index just past its opening
+    /// brace: brace matching returns the text up to the matching close.
+    private func braceMatchedBody(
+        in source: Substring,
+        afterOpenBrace: Substring.Index
+    ) -> Substring? {
+        var depth = 1
+        var index = afterOpenBrace
+        while index < source.endIndex {
+            let character = source[index]
+            if character == "{" {
+                depth += 1
+            } else if character == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return source[afterOpenBrace..<index]
+                }
+            }
+            index = source.index(after: index)
+        }
+        return nil
     }
 
     private func controllerSource() throws -> String {
