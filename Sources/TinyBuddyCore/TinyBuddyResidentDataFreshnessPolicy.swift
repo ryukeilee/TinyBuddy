@@ -350,3 +350,52 @@ public enum TinyBuddyResidentDataFreshnessPolicy {
         return "\(seconds / (60 * 60)) 小时前"
     }
 }
+
+/// The boundary/wake checkpoint the refresh coordinator announces and the app
+/// records.
+///
+/// It lives in the core module so both sides of the contract (the coordinator
+/// that detects the checkpoint, the view model that persists it into
+/// `tinybuddy.residency.v1`) can be built and tested independently.
+public struct TinyBuddyResidentDataFreshnessCheckpoint: Equatable, Sendable {
+    /// Posted on every boundary/wake checkpoint, including ones where the local
+    /// day did not change: the point is the checkpoint itself, not a rollover.
+    public static let notificationName = Notification.Name(
+        "TinyBuddy.residentDataFreshnessCheckpoint"
+    )
+    public static let userInfoKey = "TinyBuddy.residentDataFreshnessCheckpoint"
+
+    public enum Trigger: String, Equatable, Sendable {
+        /// The exact-midnight timer fired.
+        case dayBoundary
+        /// A didWake/screensDidWake/sessionDidBecomeActive revalidation ran.
+        case wake
+        /// Time environment was invalidated by the calibrator or a clock change.
+        case timeEnvironmentChanged
+    }
+
+    public let trigger: Trigger
+    public let dayIdentifier: String
+    public let assessment: TinyBuddyResidentDataFreshnessAssessment
+
+    public init(
+        trigger: Trigger,
+        dayIdentifier: String,
+        assessment: TinyBuddyResidentDataFreshnessAssessment
+    ) {
+        self.trigger = trigger
+        self.dayIdentifier = dayIdentifier
+        self.assessment = assessment
+    }
+
+    public var userInfo: [String: Any] {
+        [Self.userInfoKey: self]
+    }
+
+    public init?(userInfo: [AnyHashable: Any]?) {
+        guard let checkpoint = userInfo?[Self.userInfoKey] as? Self else {
+            return nil
+        }
+        self = checkpoint
+    }
+}

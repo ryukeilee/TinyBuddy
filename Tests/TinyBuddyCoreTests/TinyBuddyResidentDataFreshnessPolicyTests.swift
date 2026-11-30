@@ -387,3 +387,77 @@ final class TinyBuddyResidentDataFreshnessPolicyTests: XCTestCase {
         XCTAssertTrue(summary.contains("最后成功刷新 3 小时前"))
     }
 }
+
+final class TinyBuddyResidentDataFreshnessCheckpointTests: XCTestCase {
+    private func assessment(
+        committedDayIdentifier: String,
+        lastSuccessfulRefreshAt: Date?,
+        lastBoundaryCheckAt: Date?
+    ) -> TinyBuddyResidentDataFreshnessAssessment {
+        TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            TinyBuddyResidentDataFreshnessInput(
+                now: Date(timeIntervalSince1970: 1_778_576_400),
+                dayIdentifier: "2026-05-12",
+                lastSuccessfulRefreshAt: lastSuccessfulRefreshAt,
+                currentThrottleInterval: 5 * 60,
+                committedDayIdentifier: committedDayIdentifier,
+                committedRevision: 3,
+                lastBoundaryCheckAt: lastBoundaryCheckAt
+            )
+        )
+    }
+
+    func testCheckpointRoundTripsThroughNotificationUserInfo() {
+        let checkpoint = TinyBuddyResidentDataFreshnessCheckpoint(
+            trigger: .dayBoundary,
+            dayIdentifier: "2026-05-12",
+            assessment: assessment(
+                committedDayIdentifier: "2026-05-12",
+                lastSuccessfulRefreshAt: Date(timeIntervalSince1970: 1_778_576_100),
+                lastBoundaryCheckAt: nil
+            )
+        )
+
+        let decoded = TinyBuddyResidentDataFreshnessCheckpoint(userInfo: checkpoint.userInfo)
+
+        XCTAssertEqual(decoded, checkpoint)
+        XCTAssertEqual(decoded?.trigger, .dayBoundary)
+        XCTAssertEqual(decoded?.assessment.state, .healthy)
+    }
+
+    func testDecodingRejectsForeignOrMissingPayloads() {
+        XCTAssertNil(TinyBuddyResidentDataFreshnessCheckpoint(userInfo: nil))
+        XCTAssertNil(TinyBuddyResidentDataFreshnessCheckpoint(userInfo: [:]))
+        XCTAssertNil(
+            TinyBuddyResidentDataFreshnessCheckpoint(
+                userInfo: [TinyBuddyResidentDataFreshnessCheckpoint.userInfoKey: "not a checkpoint"]
+            )
+        )
+    }
+
+    func testNotificationNameIsStable() {
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessCheckpoint.notificationName.rawValue,
+            "TinyBuddy.residentDataFreshnessCheckpoint"
+        )
+    }
+
+    func testWakeCheckpointCarriesTheMissingSnapshotVerdict() {
+        let checkpoint = TinyBuddyResidentDataFreshnessCheckpoint(
+            trigger: .wake,
+            dayIdentifier: "2026-05-12",
+            assessment: assessment(
+                committedDayIdentifier: "2026-05-11",
+                lastSuccessfulRefreshAt: Date(timeIntervalSince1970: 1_778_576_100),
+                lastBoundaryCheckAt: nil
+            )
+        )
+
+        XCTAssertEqual(checkpoint.assessment.state, .blocked)
+        XCTAssertEqual(
+            checkpoint.assessment.refresh,
+            .force(.dayRollover)
+        )
+        XCTAssertTrue(checkpoint.assessment.boundaryCheckIsDue)
+    }
+}
