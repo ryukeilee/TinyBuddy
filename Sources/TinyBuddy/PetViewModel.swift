@@ -107,6 +107,8 @@ final class PetViewModel: ObservableObject {
     /// from the engine's live gate state and committed decision evidence.
     /// Pure read; never mutates sessions, the gate, or persistence.
     @Published private(set) var focusRecognitionExplanation: FocusRecognitionExplanation?
+    /// Path-free resident data-source verdict from the latest freshness checkpoint.
+    @Published private(set) var residentDataFreshnessSummary: String?
 
     var hudPresentation: TinyBuddyWidgetPresentation {
         displayPresentation
@@ -140,15 +142,18 @@ final class PetViewModel: ObservableObject {
     private let activityStore: GitTodayActivityStore
     private let combinedSnapshotStore: TinyBuddyCombinedSnapshotStore
     private let refreshStatusStore: GitActivityRefreshStatusStore
+    private let residencyRecordStore: TinyBuddyResidencyRecordStore
     private let developmentInterruptionStore: DevelopmentInterruptionSnapshotStore
     private let notificationCenter: NotificationCenter
     private let timeEnvironment: TinyBuddyTimeEnvironment
+    private let dateProvider: () -> Date
     private let registeredProjectsProvider: () -> [TinyBuddyProject]
     private let widgetReloader: () throws -> Void
     private let sharedSnapshotDiagnosticRecorder: TinyBuddySharedSnapshotDiagnosticRecorder
     private let hudSnapshotConsumptionRecorder: (TinyBuddyHUDSnapshotConsumption) -> Void
     private var rebuiltSnapshotFaultIdentifiers: Set<String>
     private var latestRefreshStatus: GitActivityRefreshStatus?
+    private var latestResidentDataFreshnessAssessment: TinyBuddyResidentDataFreshnessAssessment?
     private var latestActivitySnapshot: GitTodayActivitySnapshot
     private var latestDataAvailability: TinyBuddyDisplayDataAvailability
     private var isGitActivityRefreshing = false
@@ -167,10 +172,12 @@ final class PetViewModel: ObservableObject {
         activityStore: GitTodayActivityStore = GitTodayActivityStore(),
         combinedSnapshotStore: TinyBuddyCombinedSnapshotStore? = nil,
         refreshStatusStore: GitActivityRefreshStatusStore = GitActivityRefreshStatusStore(),
+        residencyRecordStore: TinyBuddyResidencyRecordStore = TinyBuddyResidencyRecordStore(),
         developmentInterruptionStore: DevelopmentInterruptionSnapshotStore = DevelopmentInterruptionSnapshotStore(),
         reloadWidgetForNewCurrentDaySnapshot: Bool = false,
         notificationCenter: NotificationCenter = .default,
         timeEnvironment: TinyBuddyTimeEnvironment = TinyBuddyTimeEnvironment(),
+        dateProvider: @escaping () -> Date = Date.init,
         registeredProjectsProvider: @escaping () -> [TinyBuddyProject] = { [] },
         widgetReloader: @escaping () throws -> Void = {
             TinyBuddyWidgetReloadCoordinator.shared.requestReload()
@@ -256,9 +263,11 @@ final class PetViewModel: ObservableObject {
         self.activityStore = activityStore
         self.combinedSnapshotStore = combinedSnapshotStore
         self.refreshStatusStore = refreshStatusStore
+        self.residencyRecordStore = residencyRecordStore
         self.developmentInterruptionStore = developmentInterruptionStore
         self.notificationCenter = notificationCenter
         self.timeEnvironment = timeEnvironment
+        self.dateProvider = dateProvider
         self.registeredProjectsProvider = registeredProjectsProvider
         self.widgetReloader = widgetReloader
         self.sharedSnapshotDiagnosticRecorder = sharedSnapshotDiagnosticRecorder
@@ -282,6 +291,10 @@ final class PetViewModel: ObservableObject {
             snapshot: snapshot,
             activitySnapshot: activitySnapshot,
             committedSnapshot: combinedHUDState.committedSnapshot
+        )
+        persistResidentDataFreshnessCommittedIdentity(
+            combinedHUDState.committedSnapshot,
+            dayIdentifier: timeContext?.dayIdentifier
         )
         // Trigger a Widget timeline reload when the combined snapshot was
         // just committed for a day the Widget may not have seen yet, or
@@ -399,6 +412,21 @@ final class PetViewModel: ObservableObject {
                     return
                 }
                 self.handleTimeEnvironmentDidChange()
+            }
+        })
+        observers.append(notificationCenter.addObserver(
+            forName: TinyBuddyResidentDataFreshnessCheckpoint.notificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let checkpoint = TinyBuddyResidentDataFreshnessCheckpoint(
+                userInfo: notification.userInfo
+            )
+            MainActor.assumeIsolated {
+                guard let self, let checkpoint else {
+                    return
+                }
+                self.handleResidentDataFreshnessCheckpoint(checkpoint)
             }
         })
         observers.append(notificationCenter.addObserver(
@@ -769,6 +797,82 @@ final class PetViewModel: ObservableObject {
         updateHiddenSnapshotDiagnosticSummary()
     }
 
+    private func handleResidentDataFreshnessCheckpoint(
+        _ checkpoint: TinyBuddyResidentDataFreshnessCheckpoint
+    ) {
+        let handledAt = dateProvider()
+        let existing = residencyRecordStore.loadRecord()
+        var record = existing ?? TinyBuddyResidencyRecord(
+            launchedAt: handledAt,
+            launchSource: .unknown
+        )
+        record.lastBoundaryCheckAt = handledAt
+
+        let committedSnapshot = combinedSnapshotStore.readValidated().snapshot
+        if let committedSnapshot,
+           committedSnapshot.dayIdentifier == checkpoint.dayIdentifier,
+           let revision = Int(exactly: committedSnapshot.revision),
+           record.lastCommittedDayIdentifier != checkpoint.dayIdentifier
+               || (record.lastCommittedRevision ?? -1) <= revision {
+            record.lastCommittedDayIdentifier = checkpoint.dayIdentifier
+            record.lastCommittedRevision = revision
+        }
+
+        record.dataSourceState = TinyBuddyResidentDataFreshnessPolicy.residencyState(
+            for: checkpoint.assessment.state,
+            preserving: record.dataSourceState
+        )
+        if residencyRecordStore.save(record) {
+            _ = residencyRecordStore.flush()
+        }
+        latestResidentDataFreshnessAssessment = checkpoint.assessment
+        refreshResidentDataFreshnessSummary()
+    }
+
+    private func persistResidentDataFreshnessCommittedIdentity(
+        _ committedSnapshot: TinyBuddyCombinedSnapshot?,
+        dayIdentifier: String?
+    ) {
+        guard let dayIdentifier,
+              let committedSnapshot,
+              committedSnapshot.dayIdentifier == dayIdentifier,
+              let revision = Int(exactly: committedSnapshot.revision) else {
+            return
+        }
+
+        guard let existing = residencyRecordStore.loadRecord() else {
+            return
+        }
+        let shouldUpdate = existing.lastCommittedDayIdentifier != dayIdentifier
+            || (existing.lastCommittedRevision ?? -1) <= revision
+        guard shouldUpdate else {
+            return
+        }
+
+        var record = existing
+        record.lastCommittedDayIdentifier = dayIdentifier
+        record.lastCommittedRevision = revision
+        if residencyRecordStore.save(record) {
+            _ = residencyRecordStore.flush()
+        }
+    }
+
+    private func refreshResidentDataFreshnessSummary() {
+        guard let assessment = latestResidentDataFreshnessAssessment else {
+            if residentDataFreshnessSummary != nil {
+                residentDataFreshnessSummary = nil
+            }
+            return
+        }
+        let nextSummary = TinyBuddyResidentDataFreshnessPolicy.diagnosticSummary(
+            for: assessment,
+            residency: residencyRecordStore.loadRecord()
+        )
+        if residentDataFreshnessSummary != nextSummary {
+            residentDataFreshnessSummary = nextSummary
+        }
+    }
+
     private func reloadDevelopmentInterruption(at date: Date? = nil) {
         let now = date ?? timeEnvironment.capture()?.now ?? Date()
         _ = developmentInterruptionStore.clearIfExpired(at: now)
@@ -935,6 +1039,7 @@ final class PetViewModel: ObservableObject {
         committedSnapshot: TinyBuddyCombinedSnapshot? = nil,
         dataAvailability: TinyBuddyDisplayDataAvailability = .available
     ) -> Bool {
+        let timeContext = timeEnvironment.capture()
         let nextFocusHistoryPublication = committedSnapshot?.focusHistoryPublication
         let displayPresentation = Self.makeDisplayPresentation(
             snapshot: snapshot,
@@ -944,7 +1049,7 @@ final class PetViewModel: ObservableObject {
             dataAvailability: dataAvailability,
             isRefreshing: isGitActivityRefreshing,
             onboardingCompleted: onboardingStore.isCompleted,
-            timeContext: timeEnvironment.capture()
+            timeContext: timeContext
         )
         let didChange = self.displayPresentation != displayPresentation
         if status != snapshot.status {
@@ -966,6 +1071,11 @@ final class PetViewModel: ObservableObject {
             activitySnapshot: activitySnapshot,
             committedSnapshot: committedSnapshot
         )
+        persistResidentDataFreshnessCommittedIdentity(
+            committedSnapshot,
+            dayIdentifier: timeContext?.dayIdentifier
+        )
+        refreshResidentDataFreshnessSummary()
         return didChange
     }
 
