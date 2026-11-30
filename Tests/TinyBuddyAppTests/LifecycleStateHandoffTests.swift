@@ -383,7 +383,14 @@ final class LifecycleStateHandoffTests: XCTestCase {
         // A handover must still finalize and flush: `reconcileOnLoad` closes any
         // surviving open session as a crash recovery, and a skipped flush would
         // leave a failed takeover presenting "focusing" with no live process.
+        // Pinned via the absence of the negation, because a second, unrelated
+        // `if !isPerformingReset {` (the widget-reload flush) would keep a bare
+        // substring check green if the finalize guard regressed.
         XCTAssertTrue(terminate.contains("if !isPerformingReset {"))
+        XCTAssertFalse(
+            terminate.contains("!isResidencyHandoverPending"),
+            "the handover must not skip the session finalize"
+        )
     }
 
     /// Registration and repair happen in the deferred-startup phase, through the
@@ -431,6 +438,10 @@ final class LifecycleStateHandoffTests: XCTestCase {
         )
         XCTAssertGreaterThan(request.lowerBound, propose.lowerBound)
         XCTAssertTrue(handler.contains("if enabled {"))
+        // Inside the `if enabled {` branch: disabling residency must not hand
+        // over. The catch block bounds the success path.
+        let catchBlock = try XCTUnwrap(handler.range(of: "} catch {"))
+        XCTAssertLessThan(request.upperBound, catchBlock.lowerBound)
 
         let scheduler = try methodBlock(
             named: "private func scheduleResidencyHandoverAfterIntentPersists()",

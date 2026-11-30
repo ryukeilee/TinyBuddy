@@ -1381,6 +1381,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The settings toggle persists the intent through a 0.3 s coalesced write,
     /// so the handover deliberately waits for it to land before terminating.
+    /// A handover finalizes the open focus session at the exit moment, so
+    /// turning residency on from settings ends an active session — correct
+    /// given `reconcileOnLoad` would otherwise label it a crash recovery, and
+    /// self-correcting if the user toggles it off inside the wait, because
+    /// `handoverDecision` re-reads the live agent status.
     private func scheduleResidencyHandoverAfterIntentPersists() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, !self.isTerminating, !self.isPerformingReset else { return }
