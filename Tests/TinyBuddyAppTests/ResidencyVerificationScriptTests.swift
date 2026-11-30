@@ -26,7 +26,11 @@ final class ResidencyVerificationScriptTests: XCTestCase {
     }
 
     func testScriptRejectsANonExecutableVerifierPath() throws {
-        let result = try runScript(arguments: ["--status", "--verifier", "/tmp/not-a-verifier"])
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyResidencyVerifierPathTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let missing = temporaryDirectory.appendingPathComponent("not-a-verifier")
+
+        let result = try runScript(arguments: ["--status", "--verifier", missing.path])
 
         XCTAssertEqual(result.exitCode, 2)
         XCTAssertTrue(result.error.contains("--verifier is not executable"))

@@ -740,6 +740,26 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
             ]
         ])
         XCTAssertEqual(canonicalArguments.exitCode, 0, canonicalArguments.standardError)
+
+        // A build product that is not an .app bundle must be rejected too.
+        let buildProductArguments = try verify([
+            "Label": "com.ryukeili.TinyBuddy.resident",
+            "ProgramArguments": [
+                "/Users/test/.build/debug/TinyBuddy"
+            ]
+        ])
+        XCTAssertEqual(buildProductArguments.exitCode, 1)
+        XCTAssertTrue(buildProductArguments.standardError.contains("points at another executable"))
+
+        // A bundle root is not the supervised executable either.
+        let bundleRootArguments = try verify([
+            "Label": "com.ryukeili.TinyBuddy.resident",
+            "ProgramArguments": [
+                "/tmp/elsewhere/TinyBuddy.app"
+            ]
+        ])
+        XCTAssertEqual(bundleRootArguments.exitCode, 1)
+        XCTAssertTrue(bundleRootArguments.standardError.contains("points at another executable"))
     }
 
     func testPreflightAssertsTheResidentAgentJobProgram() throws {

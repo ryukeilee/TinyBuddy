@@ -156,7 +156,9 @@ snapshot writer:
   the persisted "Start at Login" intent: with that preference off the app does
   not register the job, so residency evidence requires the preference to be on
   (the release gates and `--status` fail with `hint=enable-start-at-login`,
-  while `script/tb-install.sh` warns instead of rolling back a good install).
+  while `script/tb-install.sh` warns instead of rolling back a good install when
+  the preference is explicitly off, and still fails closed when the persisted
+  intent cannot be read).
 - **Exit semantics.** A graceful quit exits 0 and is never revived, so "Quit"
   means quit; an unsuccessful exit (crash, `SIGKILL`, watchdog) is restarted by
   launchd after `ThrottleInterval`. A bounded restart guard (3 launches inside
