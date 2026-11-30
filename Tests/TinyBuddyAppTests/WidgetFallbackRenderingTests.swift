@@ -719,23 +719,77 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         // The stale panel's number is what the Widget reads for `.stale`.
         let retainedTotal = try XCTUnwrap(publication.snapshot.recentDays.last?.focusDuration)
         XCTAssertEqual(retainedTotal, storedFocusDuration)
-
-        // Two evaluation instants an hour apart: the stored total is identical
-        // and so is the text the Widget renders from it.
-        let firstInstant = try XCTUnwrap(calendar.date(byAdding: .minute, value: 30, to: capturedAt))
-        let laterInstant = try XCTUnwrap(calendar.date(byAdding: .hour, value: 1, to: firstInstant))
-        XCTAssertEqual(publication.snapshot.recentDays.last?.focusDuration, retainedTotal)
-        XCTAssertEqual(
-            FocusHistoryDurationFormatter.text(for: publication.snapshot.recentDays.last?.focusDuration),
-            FocusHistoryDurationFormatter.text(for: retainedTotal)
-        )
         XCTAssertEqual(FocusHistoryDurationFormatter.text(for: retainedTotal), "1 小时 0 分")
 
-        // The clock-driven projection this panel deliberately avoids does grow
-        // with the evaluation instant, which is exactly why it is not used.
+        // The clock-driven projection this panel deliberately avoids grows with
+        // the evaluation instant and is never the stored total, so the number a
+        // retained panel would otherwise show is visibly wrong at both instants
+        // — which is exactly why the stale panel reports the stored total.
+        let firstInstant = try XCTUnwrap(calendar.date(byAdding: .minute, value: 30, to: capturedAt))
+        let laterInstant = try XCTUnwrap(calendar.date(byAdding: .hour, value: 1, to: firstInstant))
         let firstProjection = try XCTUnwrap(publication.currentDayDuration(at: firstInstant))
         let laterProjection = try XCTUnwrap(publication.currentDayDuration(at: laterInstant))
         XCTAssertGreaterThan(firstProjection, retainedTotal)
         XCTAssertGreaterThan(laterProjection, firstProjection)
+        XCTAssertNotEqual(
+            laterProjection,
+            retainedTotal,
+            "the live projection must not be the value the stale panel renders"
+        )
+    }
+
+    /// The accessible description follows the same exposure gate as the view: a
+    /// reader is told retained numbers only where the panel shows them next to
+    /// their cutoff, and never otherwise.
+    func testWidgetAccessibilityLabelFollowsTheRetainedMetricsExposureGate() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+
+        // A stale snapshot whose numbers may be shown carries the cutoff the
+        // label announces with them.
+        let withCutoff = stalePresentation(dayIdentifier: staleDayIdentifier, timeZone: zone)
+        XCTAssertEqual(withCutoff.state, .stale)
+        XCTAssertEqual(withCutoff.staleCutoffText, "截至 07-23")
+        XCTAssertTrue(withCutoff.showsRetainedActivityMetrics)
+
+        // A stale snapshot without a readable day exposes no retained numbers,
+        // so the label must not announce them either.
+        let withoutCutoff = TinyBuddyDisplayPresentation(
+            snapshot: makeSnapshot(dayIdentifier: "unknown-day"),
+            activitySnapshot: makeActivity(focusBlocks: 6, commits: 9, project: "StaleProject"),
+            refreshStatus: nil,
+            dataAvailability: .stale,
+            onboardingCompleted: true,
+            locale: Locale(identifier: "zh_CN"),
+            timeZone: zone
+        )
+        XCTAssertEqual(withoutCutoff.state, .stale)
+        XCTAssertNil(withoutCutoff.staleCutoffText)
+        XCTAssertFalse(withoutCutoff.showsRetainedActivityMetrics)
+        XCTAssertFalse(withoutCutoff.showsActivityMetrics)
+
+        let source = try widgetSource()
+        let label = try block(
+            in: source,
+            startingAt: "private var widgetAccessibilityLabel: String {"
+        )
+        let labelCode = strippingLineComments(label)
+
+        // The metric parts sit behind the shared exposure gate, so a state that
+        // shows no numbers is also read without them.
+        let gateMarker = "if presentation.showsActivityMetrics || presentation.showsRetainedActivityMetrics {"
+        XCTAssertTrue(labelCode.contains(gateMarker))
+        let gate = try block(in: source, startingAt: gateMarker, endingAt: "\n        }")
+        let gateCode = strippingLineComments(gate)
+        XCTAssertTrue(gateCode.contains("parts.append(\"今日专注 \\(focusMetricText)\")"))
+        XCTAssertTrue(
+            gateCode.contains("parts.append(\"今日完成 \\(presentation.completionCountText)\")")
+        )
+
+        // The honest title and the cutoff stay outside the gate: the title
+        // always leads, and the cutoff is announced wherever it exists.
+        XCTAssertTrue(labelCode.contains("parts.append(presentation.statusTitle)"))
+        XCTAssertTrue(labelCode.contains("if let staleCutoffText = presentation.staleCutoffText {"))
+        XCTAssertTrue(labelCode.contains("parts.append(staleCutoffText)"))
+        XCTAssertTrue(labelCode.contains("parts.append(\"最近项目 \\(project)\")"))
     }
 }

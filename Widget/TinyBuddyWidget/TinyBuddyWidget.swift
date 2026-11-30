@@ -726,13 +726,19 @@ struct TinyBuddyWidgetView: View {
         if let staleCutoffText = presentation.staleCutoffText {
             parts.append(staleCutoffText)
         }
-        if focusMetricIsKnown {
-            parts.append("今日专注 \(focusMetricText)")
-        } else if !focusMetricIsKnown {
-            parts.append("今日专注未知")
-        }
-        if presentation.completionCount > 0 {
-            parts.append("今日完成 \(presentation.completionCountText)")
+        // The metric parts follow the same exposure gate as the view: a reader
+        // must never be read numbers the panel does not show. That also means a
+        // `.stale` snapshot without a cutoff announces no retained numbers at
+        // all, because no surface exposes them next to it.
+        if presentation.showsActivityMetrics || presentation.showsRetainedActivityMetrics {
+            if focusMetricIsKnown {
+                parts.append("今日专注 \(focusMetricText)")
+            } else if !focusMetricIsKnown {
+                parts.append("今日专注未知")
+            }
+            if presentation.completionCount > 0 {
+                parts.append("今日完成 \(presentation.completionCountText)")
+            }
         }
         if let project = presentation.recentProjectName {
             parts.append("最近项目 \(project)")
