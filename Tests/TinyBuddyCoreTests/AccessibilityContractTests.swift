@@ -259,7 +259,10 @@ final class AccessibilityContractTests: XCTestCase {
 
         for (name, value, expectedCutoff) in cases {
             XCTAssertEqual(value.state, .stale, name)
-            XCTAssertTrue(value.showsActivityMetrics, name)
+            // Retained numbers are exposed through their own flag; the activity
+            // flag keeps describing today's state and stays false here.
+            XCTAssertTrue(value.showsRetainedActivityMetrics, name)
+            XCTAssertFalse(value.showsActivityMetrics, name)
             let cutoff = value.staleCutoffText
             XCTAssertEqual(cutoff, expectedCutoff, name)
             XCTAssertFalse(cutoff?.isEmpty ?? true, "\(name): the cutoff must not be empty")
@@ -273,9 +276,11 @@ final class AccessibilityContractTests: XCTestCase {
             )
         }
 
-        // The layout exposes the badge on every size so no surface can render
-        // the retained numbers without it, and it survives the accessibility
-        // text scale that hides decorative text.
+        // The badge follows the retained numbers rather than appearing on its
+        // own: on the Widget sizes at the standard text scale both are present,
+        // and wherever the layout hides the numbers (the HUD, or the Widget's
+        // accessibility text scale) the badge is hidden with them, so no
+        // surface ever shows a cutoff with no numbers or numbers with no cutoff.
         let stale = presentation(
             activity: activity(focus: 3, completion: 4),
             dataAvailability: .stale
@@ -286,7 +291,13 @@ final class AccessibilityContractTests: XCTestCase {
                     presentation: stale,
                     environment: TinyBuddyDisplayEnvironment(size: size, textScale: textScale)
                 )
-                XCTAssertTrue(layout.showsRetainedDataBadge, "\(size.rawValue)/\(textScale.rawValue)")
+                let context = "\(size.rawValue)/\(textScale.rawValue)"
+                XCTAssertEqual(layout.showsRetainedDataBadge, layout.showsMetrics, context)
+                XCTAssertEqual(
+                    layout.showsMetrics,
+                    size != .standard && textScale == .standard,
+                    context
+                )
             }
         }
 

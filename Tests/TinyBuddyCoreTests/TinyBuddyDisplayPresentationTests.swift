@@ -189,7 +189,9 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
                 value.accentRole.rawValue,
                 value.action?.rawValue ?? "-",
                 value.expression,
-                value.showsActivityMetrics ? "metrics" : "no-metrics",
+                value.showsActivityMetrics
+                    ? "metrics"
+                    : (value.showsRetainedActivityMetrics ? "retained" : "no-metrics"),
                 value.staleCutoffText ?? "-"
             ].joined(separator: "|")
         }.joined(separator: "\n")
@@ -202,7 +204,7 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
             authorizationInvalid|仓库目录授权已失效|目录可能已移动、移除或被撤销；重新授权后即可恢复。|lock.trianglebadge.exclamationmark|warning|reauthorize|•?•|no-metrics|-
             readFailed|数据读取失败|当前继续保留上次可信结果；共享数据（App Group）的读取被系统拒绝。可重试读取；若持续失败，需重新安装带正确签名和共享授权的版本，或恢复访问授权。|lock.slash|error|rescan|×_×|no-metrics|-
             stale|数据已过期|当前快照不属于今天，刷新完成前不会当作今日数据展示。|clock.badge.exclamationmark|warning|rescan|•_•|no-metrics|-
-            stale|数据已过期|当前快照不属于今天；以下数字来自上次可信快照，刷新完成后会更新。|clock.badge.exclamationmark|warning|rescan|•_•|metrics|截至 07-18
+            stale|数据已过期|当前快照不属于今天；显示的是上次可信快照，刷新完成后会更新。|clock.badge.exclamationmark|warning|rescan|•_•|retained|截至 07-18
             noRepositories|未发现 Git 仓库|已授权目录中没有可识别的 Git 仓库。|folder.badge.minus|warning|addDirectory|•ᴗ•|no-metrics|-
             completedToday|今日完成|今天已经有完成记录，可以继续推进下一项。|checkmark.circle.fill|success|-|★ᴗ★|metrics|-
             partial|数据部分可用|可用仓库已更新，异常仓库已安全跳过。|exclamationmark.circle|warning|rescan|•~•|no-metrics|-
@@ -570,9 +572,10 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         )
         XCTAssertEqual(stale.state, .stale)
         // A retained focus-history slice is renderable data even when the Git
-        // fields are absent, so the stale presentation keeps its numbers and
-        // carries the cutoff those numbers belong to.
-        XCTAssertTrue(stale.showsActivityMetrics)
+        // fields are absent, so the stale presentation exposes its retained
+        // numbers on the surfaces that can carry the cutoff with them.
+        XCTAssertFalse(stale.showsActivityMetrics)
+        XCTAssertTrue(stale.showsRetainedActivityMetrics)
         XCTAssertEqual(stale.staleCutoffText, "截至 07-18")
         XCTAssertEqual(
             TinyBuddyDisplayLayout(
@@ -658,8 +661,10 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
             dataAvailability: .stale
         )
 
-        // Retained numbers stay visible while the state stays `.stale`.
-        XCTAssertTrue(staleValue.showsActivityMetrics)
+        // Retained numbers stay visible on the Widget surfaces while the state
+        // stays `.stale`; the HUD keeps its pre-existing non-activity layout.
+        XCTAssertFalse(staleValue.showsActivityMetrics)
+        XCTAssertTrue(staleValue.showsRetainedActivityMetrics)
         XCTAssertEqual(staleValue.staleCutoffText, "截至 07-18")
 
         for size in [TinyBuddyDisplayLayoutSize.compact, .expanded] {
@@ -710,12 +715,10 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
                 XCTAssertFalse(accessibility.showsMetrics)
                 XCTAssertFalse(accessibility.showsProject)
                 XCTAssertFalse(accessibility.showsDataDate)
-                // The cutoff is semantic, so it survives the accessibility
-                // text scale where the badge's visual siblings are hidden.
-                XCTAssertEqual(
-                    accessibility.showsRetainedDataBadge,
-                    value.staleCutoffText != nil
-                )
+                // The badge follows the retained numbers, never the reverse: at
+                // the accessibility text scale the Widget hides the metric
+                // panels, so it must not leave a cutoff line on its own.
+                XCTAssertFalse(accessibility.showsRetainedDataBadge)
                 XCTAssertEqual(accessibility.titleLineLimit, 2)
                 XCTAssertEqual(accessibility.messageLineLimit, 1)
             }
@@ -1054,9 +1057,10 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         XCTAssertFalse(value.message.contains("读取失败"))
         XCTAssertEqual(value.action, .rescan)
         XCTAssertEqual(value.accentRole, .warning)
-        // The retained snapshot's numbers stay visible, with the cutoff they
+        // The retained snapshot's numbers stay exposed, with the cutoff they
         // belong to, but the state itself never becomes today's activity state.
-        XCTAssertTrue(value.showsActivityMetrics)
+        XCTAssertFalse(value.showsActivityMetrics)
+        XCTAssertTrue(value.showsRetainedActivityMetrics)
         XCTAssertEqual(value.staleCutoffText, "截至 07-18")
         XCTAssertFalse(value.state.isActivityState)
         XCTAssertNil(value.readFailureReason)
@@ -1389,7 +1393,8 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         XCTAssertEqual(stale.action, .rescan)
 
         // The retained snapshot's own numbers stay renderable...
-        XCTAssertTrue(stale.showsActivityMetrics)
+        XCTAssertFalse(stale.showsActivityMetrics)
+        XCTAssertTrue(stale.showsRetainedActivityMetrics)
         XCTAssertEqual(stale.focusCount, 3)
         XCTAssertEqual(stale.completionCount, 4)
         XCTAssertEqual(stale.focusCountText, "3")
@@ -1405,13 +1410,16 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         )
         XCTAssertTrue(stale.message.contains("上次可信快照"), stale.message)
 
+        // Numbers and their cutoff are inseparable, and only the Widget
+        // surfaces carry both: the HUD keeps its pre-existing non-activity
+        // layout, so it shows neither.
         for size in TinyBuddyDisplayLayoutSize.allCases {
             let layout = TinyBuddyDisplayLayout(
                 presentation: stale,
                 environment: TinyBuddyDisplayEnvironment(size: size)
             )
-            XCTAssertTrue(layout.showsRetainedDataBadge, size.rawValue)
-            XCTAssertTrue(layout.showsMetrics, size.rawValue)
+            XCTAssertEqual(layout.showsMetrics, size != .standard, size.rawValue)
+            XCTAssertEqual(layout.showsRetainedDataBadge, layout.showsMetrics, size.rawValue)
         }
     }
 
@@ -1466,11 +1474,13 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         XCTAssertEqual(crossDay.staleCutoffText, "截至 07-18")
 
         // The current time is never used: a stale snapshot is not today's, and
-        // stamping it with `now` would misdate it.
+        // stamping it with `now` would misdate it. The instant is pinned to
+        // another year so this assertion cannot pass or fail because of the
+        // machine clock on the snapshot's own day.
         let stampedWithNow = presentation(
             activity: activity(focus: 3, completion: 4),
             dataAvailability: .stale,
-            retainedDataWrittenAt: Date()
+            retainedDataWrittenAt: date(2020, 1, 2, 9, 30)
         )
         XCTAssertEqual(stampedWithNow.staleCutoffText, "截至 07-18")
         XCTAssertFalse(stampedWithNow.staleCutoffText?.contains(":") == true)
@@ -1514,8 +1524,12 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         for value in values {
             XCTAssertEqual(
                 value.staleCutoffText != nil,
-                value.state == .stale && value.showsActivityMetrics,
-                "\(value.state.rawValue): a stale cutoff exists exactly when retained numbers render"
+                value.showsRetainedActivityMetrics,
+                "\(value.state.rawValue): a stale cutoff exists exactly when retained numbers are exposed"
+            )
+            XCTAssertFalse(
+                value.showsActivityMetrics && value.state == .stale,
+                "\(value.state.rawValue): retained data never becomes today's activity metrics"
             )
         }
 

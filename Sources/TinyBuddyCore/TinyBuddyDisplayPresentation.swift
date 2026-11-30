@@ -173,13 +173,22 @@ public struct TinyBuddyDisplayPresentation: Equatable, Sendable {
     public let dataDateText: String?
     /// The retained snapshot's own cutoff, for example `截至 07-18 08:00`.
     ///
-    /// Non-nil exactly while a `.stale` presentation renders retained metric
-    /// numbers, so a reader never sees stale numbers without knowing which
-    /// moment they belong to. The text is derived from the displayed
-    /// snapshot's own day and, when it belongs to that same local day, from a
-    /// supplied write instant. It never substitutes `now`: a stale snapshot is
-    /// by definition not today's, so a current-time stamp would misdate it.
+    /// Non-nil exactly while a `.stale` presentation exposes retained metric
+    /// numbers (`showsRetainedActivityMetrics`), so a reader never sees stale
+    /// numbers without knowing which moment they belong to. The text is
+    /// derived from the displayed snapshot's own day and, when it belongs to
+    /// that same local day, from a supplied write instant. It never
+    /// substitutes `now`: a stale snapshot is by definition not today's, so a
+    /// current-time stamp would misdate it.
     public let staleCutoffText: String?
+    /// Whether a `.stale` presentation exposes the retained snapshot's numbers.
+    ///
+    /// This is deliberately separate from `showsActivityMetrics`: that flag
+    /// describes today's activity state, and it stays false for `.stale` so no
+    /// surface can mistake retained data for current data. Only the surfaces
+    /// that render the retained cutoff alongside the numbers opt in, which
+    /// keeps `.stale` numbers and their cutoff inseparable.
+    public let showsRetainedActivityMetrics: Bool
     public let showsActivityMetrics: Bool
     public let isRefreshing: Bool
     public let displayState: DisplayState
@@ -283,17 +292,21 @@ public struct TinyBuddyDisplayPresentation: Equatable, Sendable {
             writtenAt: retainedDataWrittenAt ?? refreshStatus?.refreshedAt,
             timeZone: timeZone
         )
-        let showsActivityMetrics = Self.showsActivityMetrics(
+        let showsRetainedActivityMetrics = Self.showsRetainedActivityMetrics(
             state: state,
             hasRenderableMetrics: hasActivitySnapshot || hasFocusHistoryMetric,
             hasRetainedCutoff: retainedCutoffText != nil
+        )
+        let showsActivityMetrics = Self.showsActivityMetrics(
+            state: state,
+            hasRenderableMetrics: hasActivitySnapshot || hasFocusHistoryMetric
         )
         let content = Self.content(
             for: state,
             readFailureReason: Self.readFailureReason(from: dataAvailability),
             refreshStatus: refreshStatus,
             onboardingCompleted: onboardingCompleted,
-            rendersRetainedMetrics: showsActivityMetrics
+            exposesRetainedMetrics: showsRetainedActivityMetrics
         )
         let refreshNotice = Self.refreshNotice(
             for: state,
@@ -332,7 +345,8 @@ public struct TinyBuddyDisplayPresentation: Equatable, Sendable {
         self.completionCountText = Self.metricText(completionCount, locale: locale)
         self.recentProjectName = recentProjectName
         self.dataDateText = Self.dataDateText(snapshot.stats.dayIdentifier)
-        self.staleCutoffText = showsActivityMetrics ? retainedCutoffText : nil
+        self.staleCutoffText = showsRetainedActivityMetrics ? retainedCutoffText : nil
+        self.showsRetainedActivityMetrics = showsRetainedActivityMetrics
         self.showsActivityMetrics = showsActivityMetrics
         self.isRefreshing = isRefreshing
         self.displayState = displayState
@@ -601,30 +615,37 @@ public struct TinyBuddyDisplayPresentation: Equatable, Sendable {
         }
     }
 
-    /// Whether a state may render metric numbers at all.
+    /// Whether a state may render today's metric numbers.
     ///
-    /// `.stale` participates only when a retained cutoff is available: the
-    /// numbers then travel with the moment they belong to. `.loading`,
-    /// authorization states and `.noRepositories` never render numbers because
-    /// they carry no usable snapshot at all.
+    /// `.stale` never qualifies: its numbers are retained data, reported
+    /// through `showsRetainedActivityMetrics` instead. `.loading`, authorization
+    /// states and `.noRepositories` never render numbers because they carry no
+    /// usable snapshot at all.
     private static func showsActivityMetrics(
         state: TinyBuddyDisplayState,
-        hasRenderableMetrics: Bool,
-        hasRetainedCutoff: Bool
+        hasRenderableMetrics: Bool
     ) -> Bool {
         guard hasRenderableMetrics else {
             return false
         }
         switch state {
         case .loading, .authorizationRequired, .authorizationInvalid,
-             .noRepositories:
+             .noRepositories, .stale:
             return false
-        case .stale:
-            return hasRetainedCutoff
         case .idle, .focusing, .paused, .completedToday, .noActivity,
              .partial, .readFailed:
             return true
         }
+    }
+
+    /// Whether a `.stale` presentation exposes the retained snapshot's numbers,
+    /// which is only allowed together with the cutoff they belong to.
+    private static func showsRetainedActivityMetrics(
+        state: TinyBuddyDisplayState,
+        hasRenderableMetrics: Bool,
+        hasRetainedCutoff: Bool
+    ) -> Bool {
+        state == .stale && hasRenderableMetrics && hasRetainedCutoff
     }
 
     private static func content(
@@ -632,7 +653,7 @@ public struct TinyBuddyDisplayPresentation: Equatable, Sendable {
         readFailureReason: TinyBuddySharedSnapshotReason?,
         refreshStatus: GitActivityRefreshStatus?,
         onboardingCompleted: Bool,
-        rendersRetainedMetrics: Bool
+        exposesRetainedMetrics: Bool
     ) -> (
         title: String,
         message: String,
@@ -700,12 +721,15 @@ public struct TinyBuddyDisplayPresentation: Equatable, Sendable {
             )
         case .stale:
             // The state stays `.stale`: retained numbers are never promoted to
-            // current data. The copy keeps the honest headline and names which
-            // retained snapshot the numbers came from.
+            // current data. The copy keeps the honest headline and names the
+            // retained snapshot the content came from. It deliberately does
+            // not claim that numbers are rendered, because a surface may hide
+            // the metrics (for example the HUD keeps its pre-existing
+            // non-activity layout) while showing this same message.
             return (
                 "数据已过期",
-                rendersRetainedMetrics
-                    ? "当前快照不属于今天；以下数字来自上次可信快照，刷新完成后会更新。"
+                exposesRetainedMetrics
+                    ? "当前快照不属于今天；显示的是上次可信快照，刷新完成后会更新。"
                     : "当前快照不属于今天，刷新完成前不会当作今日数据展示。",
                 "clock.badge.exclamationmark",
                 .warning,
@@ -882,14 +906,6 @@ public struct TinyBuddyDisplayPresentation: Equatable, Sendable {
         let month: String
         let day: String
 
-        var components: DateComponents {
-            DateComponents(
-                year: year,
-                month: Int(month),
-                day: Int(day)
-            )
-        }
-
         /// Whether `date`, read in the presentation's time zone, falls on this
         /// snapshot day.
         func matches(_ date: Date, timeZone: TimeZone) -> Bool {
@@ -999,9 +1015,10 @@ public struct TinyBuddyDisplayLayout: Equatable, Sendable {
     public let showsMessage: Bool
     public let showsDataDate: Bool
     /// Whether the layout renders the retained-data cutoff badge of a `.stale`
-    /// presentation. The badge is semantic, not decorative, so it is shown at
-    /// every text scale: a reader must never see retained numbers without the
-    /// moment they belong to.
+    /// presentation. It is tied to the retained numbers: a badge never appears
+    /// without them and they never appear without it, so it is shown exactly
+    /// where `showsMetrics` reports the retained data (and at every text scale
+    /// where those numbers are rendered).
     public let showsRetainedDataBadge: Bool
     public let stacksMetricsVertically: Bool
     public let usesEnhancedContrast: Bool
@@ -1025,12 +1042,13 @@ public struct TinyBuddyDisplayLayout: Equatable, Sendable {
             && accessibilityText == false
             && presentation.state == .partial
             && presentation.showsActivityMetrics
-        // A stale presentation renders the retained snapshot's numbers on every
-        // Widget size: an empty panel is exactly what this change removes. The
-        // numbers are scoped by the retained cutoff badge and the honest
-        // message, and the state itself stays `.stale`.
-        let showsRetainedActivityDetails = presentation.state == .stale
-            && presentation.showsActivityMetrics
+        // Retained `.stale` numbers belong to the snapshot-backed Widget
+        // surfaces only. The HUD keeps its pre-existing non-activity layout
+        // (no metrics for `.stale`), so a surface that cannot show the retained
+        // cutoff never shows the retained numbers either.
+        let showsRetainedActivityDetails = isHUD == false
+            && accessibilityText == false
+            && presentation.showsRetainedActivityMetrics
 
         showsBrandLabel = isHUD || accessibilityText == false
         showsExpression = accessibilityText == false
@@ -1038,7 +1056,7 @@ public struct TinyBuddyDisplayLayout: Equatable, Sendable {
             ? presentation.showsActivityMetrics
             : accessibilityText == false
                 && (prioritizesActivity || showsPartialActivityDetails || showsRetainedActivityDetails)
-                && presentation.showsActivityMetrics
+                && (presentation.showsActivityMetrics || presentation.showsRetainedActivityMetrics)
         showsProject = accessibilityText == false
             && presentation.recentProjectName != nil
             && (isHUD || (isExpandedWidget && (prioritizesActivity || showsPartialActivityDetails)))
@@ -1051,8 +1069,9 @@ public struct TinyBuddyDisplayLayout: Equatable, Sendable {
             || (prioritizesActivity == false && showsPartialActivityDetails == false)
         showsDataDate = accessibilityText == false
             && (isHUD || (isExpandedWidget && (prioritizesActivity || showsPartialActivityDetails)))
-        showsRetainedDataBadge = presentation.staleCutoffText != nil
-            && (isHUD || isCompactWidget || isExpandedWidget)
+        // Numbers and their cutoff are inseparable: the badge renders exactly
+        // where this layout renders the retained numbers, and nowhere else.
+        showsRetainedDataBadge = presentation.staleCutoffText != nil && showsMetrics
         stacksMetricsVertically = isHUD && accessibilityText
         usesEnhancedContrast = environment.increasedContrast
         allowsMotion = environment.reduceMotion == false && environment.lowPower == false
