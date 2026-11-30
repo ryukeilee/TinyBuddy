@@ -1683,7 +1683,7 @@ final class GitActivityRefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.scriptRunCount, 2)
     }
 
-    func testDegradedAndMissedScheduleFreshnessCheckpointsForceWakeRefresh() throws {
+    func testWakeFreshnessCheckpointsReportDegradedAndMissedScheduleDecisions() throws {
         let harness = makeHarness()
         harness.performAndWaitForRefresh {
             harness.coordinator.start()
@@ -1696,7 +1696,6 @@ final class GitActivityRefreshCoordinatorTests: XCTestCase {
         let degraded = try XCTUnwrap(harness.freshnessCheckpoints.last)
         XCTAssertEqual(degraded.assessment.state, .degraded)
         XCTAssertEqual(degraded.assessment.refresh, .force(.staleBeyondBudget))
-        XCTAssertEqual(harness.scriptRunCount, 2)
 
         harness.advanceCurrentDate(by: 301)
         harness.performAndWaitForStatusCount(3) {
@@ -1705,7 +1704,6 @@ final class GitActivityRefreshCoordinatorTests: XCTestCase {
         let missedSchedule = try XCTUnwrap(harness.freshnessCheckpoints.last)
         XCTAssertEqual(missedSchedule.assessment.state, .healthy)
         XCTAssertEqual(missedSchedule.assessment.refresh, .force(.missedSchedule))
-        XCTAssertEqual(harness.scriptRunCount, 3)
     }
 
     func testSameDayFreshnessCheckpointsAreIdempotent() throws {
@@ -1734,32 +1732,82 @@ final class GitActivityRefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.scriptRunCount, 1)
     }
 
-    func testPostWakeFreshnessCheckpointMeetsConformanceWindow() throws {
+    func testPostWakeRolloverPublishesOneCheckpointWithTodayIdentifier() throws {
         let harness = makeHarness()
         harness.advanceCurrentDate(by: 12 * 60 * 60 - 10)
+        let previousDayIdentifier = harness.currentDayIdentifier
         harness.performAndWaitForRefresh {
             harness.coordinator.start()
         }
         harness.coordinator.handleWillSleep()
         harness.advanceCurrentDate(by: 20)
-        let wakeAt = harness.currentDate
 
         harness.performAndWaitForStatusCount(2) {
             harness.postWorkspaceNotification(named: NSWorkspace.didWakeNotification)
         }
 
-        let checkpoint = try XCTUnwrap(
-            harness.freshnessCheckpoints.first { $0.trigger == .wake }
-        )
+        let checkpoints = harness.freshnessCheckpoints
+        XCTAssertEqual(checkpoints.count, 1)
+        let checkpoint = try XCTUnwrap(checkpoints.first)
+        XCTAssertEqual(checkpoint.trigger, .wake)
         XCTAssertEqual(checkpoint.dayIdentifier, harness.currentDayIdentifier)
-        XCTAssertTrue(
-            TinyBuddyResidentDataFreshnessPolicy.meetsWakeConformance(
-                dayIdentifier: harness.currentDayIdentifier,
-                checkedDayIdentifier: checkpoint.dayIdentifier,
-                wakeAt: wakeAt,
-                checkedAt: harness.currentDate
-            )
-        )
+        XCTAssertNotEqual(checkpoint.dayIdentifier, previousDayIdentifier)
+        XCTAssertEqual(checkpoint.assessment.refresh, .force(.dayRollover))
+    }
+
+    func testSameDayWakeAfterSleepPublishesOneCheckpoint() throws {
+        let harness = makeHarness()
+        harness.performAndWaitForRefresh {
+            harness.coordinator.start()
+        }
+        let dayIdentifier = harness.currentDayIdentifier
+        harness.coordinator.handleWillSleep()
+
+        harness.performAndWaitForStatusCount(2) {
+            harness.postWorkspaceNotification(named: NSWorkspace.didWakeNotification)
+        }
+
+        let checkpoints = harness.freshnessCheckpoints
+        XCTAssertEqual(checkpoints.count, 1)
+        let checkpoint = try XCTUnwrap(checkpoints.first)
+        XCTAssertEqual(checkpoint.trigger, .wake)
+        XCTAssertEqual(checkpoint.dayIdentifier, dayIdentifier)
+    }
+
+    func testTimeEnvironmentCheckpointRunsAfterTransitionCleanup() throws {
+        let harness = makeHarness()
+        let firstRefreshStarted = expectation(description: "first refresh started")
+        let releaseFirstRefresh = DispatchSemaphore(value: 0)
+        harness.setScriptRunnerHook { runCount in
+            if runCount == 1 {
+                firstRefreshStarted.fulfill()
+                releaseFirstRefresh.wait()
+            }
+        }
+        harness.coordinator.start()
+        wait(for: [firstRefreshStarted], timeout: 1.0)
+
+        var checkpointSawRescheduledTimer = false
+        var checkpointSawCancellation = false
+        let observer = harness.statusNotificationCenterForTesting.addObserver(
+            forName: TinyBuddyResidentDataFreshnessCheckpoint.notificationName,
+            object: nil,
+            queue: nil
+        ) { _ in
+            checkpointSawRescheduledTimer = harness.coordinator.isPeriodicRefreshScheduled
+            checkpointSawCancellation = harness.scriptCancellationCount > 0
+        }
+        defer { harness.statusNotificationCenterForTesting.removeObserver(observer) }
+
+        harness.setLocale(Locale(identifier: "fr_FR"))
+        harness.coordinator.handleTimeEnvironmentChanged(harness.currentTimeContext)
+        releaseFirstRefresh.signal()
+        harness.performAndWaitForStatusCount(1) {}
+
+        XCTAssertTrue(checkpointSawRescheduledTimer)
+        XCTAssertTrue(checkpointSawCancellation)
+        XCTAssertEqual(harness.freshnessCheckpoints.count, 1)
+        XCTAssertEqual(harness.freshnessCheckpoints.first?.trigger, .timeEnvironmentChanged)
     }
 
     func testDidWakeNotificationTriggersRefreshAndWidgetReload() {

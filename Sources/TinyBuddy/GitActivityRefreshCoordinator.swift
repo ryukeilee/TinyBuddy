@@ -461,8 +461,8 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
         self.dailyStatsStore = dailyStatsStore
         let resolvedCombinedSnapshotStore = combinedSnapshotStore ?? dailyStatsStore.makeCombinedSnapshotStore()
         self.combinedSnapshotStore = resolvedCombinedSnapshotStore
-        let residencyRecordStore = TinyBuddyResidencyRecordStore()
         self.residentFreshnessInputProvider = residentFreshnessInputProvider ?? {
+            let residencyRecordStore = TinyBuddyResidencyRecordStore()
             let snapshot = resolvedCombinedSnapshotStore.readValidated().snapshot
             return (
                 committedDayIdentifier: snapshot?.dayIdentifier,
@@ -1010,7 +1010,9 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
 
     private func requestWakeRefresh(trigger: GitTodayActivityRefreshTrigger) {
         let context = timeEnvironment.capture() ?? activeTimeContext
-        _ = announceResidentFreshnessCheckpoint(trigger: .wake, timeContext: context)
+        if !needsWakeRevalidation {
+            _ = announceResidentFreshnessCheckpoint(trigger: .wake, timeContext: context)
+        }
 
         if needsWakeRevalidation,
            refreshPowerStateIfNeeded(force: true) {
@@ -1024,7 +1026,8 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
                 invalidateTimeEnvironment(
                     adopting: context,
                     trigger: trigger,
-                    monotonicTime: monotonicTime
+                    monotonicTime: monotonicTime,
+                    checkpointTrigger: .wake
                 )
                 return
             }
@@ -1033,6 +1036,7 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
                 scheduleTimerIfNeeded(forceReschedule: true)
                 updateRepositoryChangeMonitoring()
             }
+            _ = announceResidentFreshnessCheckpoint(trigger: .wake, timeContext: context)
         }
 
         guard isApplicationActive else {
@@ -2088,10 +2092,6 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
     ) {
         advanceLifecycleGeneration()
         activeTimeContext = context
-        _ = announceResidentFreshnessCheckpoint(
-            trigger: checkpointTrigger ?? .timeEnvironmentChanged,
-            timeContext: context
-        )
         invalidateActiveRefreshExecution()
         pendingRefreshRequest = nil
         didReloadWidgetDuringCurrentRefresh = false
@@ -2108,6 +2108,10 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
             scheduleDayBoundaryTimer()
             updateRepositoryChangeMonitoring()
         }
+        _ = announceResidentFreshnessCheckpoint(
+            trigger: checkpointTrigger ?? .timeEnvironmentChanged,
+            timeContext: context
+        )
         statusNotificationCenter.post(
             name: .tinyBuddyTimeEnvironmentDidChange,
             object: context,
