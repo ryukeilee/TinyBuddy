@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  User-level LaunchAgent embedded in TinyBuddy.app/Contents/Library/LaunchAgents
+	  and registered through SMAppService.agent(plistName:).
+
+	  This job tracks the app executable itself, so residency adds no helper
+	  process, no second writer, no additional data path and no extra
+	  entitlement. launchd starts it at login and after any unsuccessful exit
+	  (crash, SIGKILL, watchdog); a graceful quit exits 0 and is never revived,
+	  which keeps "Quit" meaning quit. See TinyBuddyResidentAgentPolicy for the
+	  policy that mirrors these semantics.
+	-->
+	<key>Label</key>
+	<string>com.ryukeili.TinyBuddy.resident</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/TinyBuddy</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.ryukeili.TinyBuddy</string>
+	</array>
+</dict>
+</plist>

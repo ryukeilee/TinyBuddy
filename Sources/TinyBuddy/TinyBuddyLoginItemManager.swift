@@ -30,6 +30,14 @@ enum TinyBuddyLoginItemError: Error, LocalizedError, Equatable {
 /// Observable source of truth for the "launch at login" SMAppService state.
 /// The status is cached, refreshed on demand, and every refresh broadcasts a
 /// typed status change so the UI never derives its toggle from a stale query.
+///
+/// The toggle now means "keep TinyBuddy resident": the default implementation
+/// drives the embedded LaunchAgent (`com.ryukeili.TinyBuddy.resident`) through
+/// `TinyBuddyResidentAgentGate`, not `SMAppService.mainApp`. The gate is the
+/// single place that enforces the install-path rule, so a build product in
+/// DerivedData can never leave a launchd job pointing at a temporary path, and
+/// a stale `mainApp` registration is removed once at startup by
+/// `TinyBuddyResidentAgentController.migrateMainAppLoginItemIfNeeded()`.
 @MainActor
 final class TinyBuddyLoginItemManager {
     /// Mirrors `SMAppService.Status`; `.error` also covers unknown future
@@ -63,8 +71,12 @@ final class TinyBuddyLoginItemManager {
                 TinyBuddyLoginItemManager.productionStatus()
             }
         },
-        register: @escaping RegistrationHandler = { try SMAppService.mainApp.register() },
-        unregister: @escaping RegistrationHandler = { try SMAppService.mainApp.unregister() },
+        register: @escaping RegistrationHandler = {
+            try TinyBuddyResidentAgentGate.live().register()
+        },
+        unregister: @escaping RegistrationHandler = {
+            try TinyBuddyResidentAgentGate.live().unregister()
+        },
         notificationCenter: NotificationCenter = .default
     ) {
         self.statusProvider = statusProvider
@@ -141,7 +153,7 @@ final class TinyBuddyLoginItemManager {
     }
 
     private static func productionStatus() -> Status {
-        switch SMAppService.mainApp.status {
+        switch TinyBuddyResidentAgentGate.live().status() {
         case .enabled:
             return .enabled
         case .notRegistered:
@@ -150,7 +162,7 @@ final class TinyBuddyLoginItemManager {
             return .requiresApproval
         case .notFound:
             return .notFound
-        @unknown default:
+        case .error, .unavailable:
             return .error
         }
     }

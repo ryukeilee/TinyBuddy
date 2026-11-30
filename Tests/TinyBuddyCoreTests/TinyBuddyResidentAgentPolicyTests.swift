@@ -1,0 +1,364 @@
+import Foundation
+import XCTest
+@testable import TinyBuddyCore
+
+final class TinyBuddyResidentAgentPolicyTests: XCTestCase {
+    // MARK: - Install-path registration scope
+
+    func testInstalledBundleRegisters() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.registrationDecision(
+                bundlePath: "/Applications/TinyBuddy.app"
+            ),
+            .register
+        )
+    }
+
+    func testInstallDirectoryOverrideIsHonoured() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.registrationDecision(
+                bundlePath: "/Users/dev/Applications/TinyBuddy.app",
+                installDirectory: "/Users/dev/Applications"
+            ),
+            .register
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.registrationDecision(
+                bundlePath: "/Users/dev/Applications/TinyBuddy.app",
+                installDirectory: "/Applications"
+            ),
+            .unregister
+        )
+    }
+
+    func testBuildProductNeverRegisters() {
+        // A DerivedData build must not own the job: `BundleProgram` would point
+        // at a path that disappears on the next build.
+        let derivedData = "/Users/dev/Library/Developer/Xcode/DerivedData/TinyBuddy-abc123/"
+            + "Build/Products/Debug/TinyBuddy.app"
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.registrationDecision(bundlePath: derivedData),
+            .unregister
+        )
+    }
+
+    func testNestedOrNonBundlePathsAreNotInstalled() {
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath(
+                "/Applications/TinyBuddy.app/Contents/MacOS"
+            )
+        )
+        // One level deeper than the install directory.
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath(
+                "/Applications/Sub/TinyBuddy.app"
+            )
+        )
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath("/Applications/TinyBuddy")
+        )
+        XCTAssertFalse(TinyBuddyResidentAgentPolicy.isInstalledBundlePath(""))
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath(
+                "/Applications/TinyBuddy.app",
+                installDirectory: ""
+            )
+        )
+    }
+
+    func testUnnormalizedInstalledPathStillMatches() {
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath(
+                "//Applications/./TinyBuddy.app",
+                installDirectory: "/Applications/"
+            )
+        )
+    }
+
+    // MARK: - One-shot registration repair
+
+    func testRepairsOnlyProvablyWrongRegistrations() {
+        let bundle = "/Applications/TinyBuddy.app"
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.shouldRepairRegistration(
+                status: .notFound,
+                registeredBundlePath: bundle,
+                currentBundlePath: bundle
+            )
+        )
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.shouldRepairRegistration(
+                status: .error,
+                registeredBundlePath: nil,
+                currentBundlePath: bundle
+            )
+        )
+        // An upgrade that moved the bundle leaves the job pointing elsewhere.
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.shouldRepairRegistration(
+                status: .enabled,
+                registeredBundlePath: "/Applications/Old/TinyBuddy.app",
+                currentBundlePath: bundle
+            )
+        )
+        // A pending approval is the user's decision, never an automatic repair.
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.shouldRepairRegistration(
+                status: .requiresApproval,
+                registeredBundlePath: nil,
+                currentBundlePath: bundle
+            )
+        )
+        // A healthy registration at the same path is left alone.
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.shouldRepairRegistration(
+                status: .enabled,
+                registeredBundlePath: bundle,
+                currentBundlePath: bundle
+            )
+        )
+        // Nothing recorded yet means nothing can be provably stale.
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.shouldRepairRegistration(
+                status: .enabled,
+                registeredBundlePath: nil,
+                currentBundlePath: bundle
+            )
+        )
+        // The service could not be built at all; retrying in-process is useless.
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.shouldRepairRegistration(
+                status: .unavailable,
+                registeredBundlePath: nil,
+                currentBundlePath: bundle
+            )
+        )
+    }
+
+    func testBundlePathComparisonFollowsRegistryConvention() {
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.sameBundlePath(
+                "/Applications/TinyBuddy.app",
+                "/Applications/./TinyBuddy.app"
+            )
+        )
+        // The project registry folds case, so a spelling difference must not
+        // trigger a needless unregister/register cycle.
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.sameBundlePath(
+                "/Applications/TinyBuddy.app",
+                "/applications/tinybuddy.app"
+            )
+        )
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.sameBundlePath(
+                "/Applications/TinyBuddy.app",
+                "/Applications/TinyBuddy 2.app"
+            )
+        )
+    }
+
+    // MARK: - Restart-loop circuit breaker
+
+    func testRestartGuardTripsOnThirdLaunchInsideFiveMinutes() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let twoPrior = [now.addingTimeInterval(-120), now.addingTimeInterval(-60)]
+
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.restartGuardDecision(
+                previousLaunchTimestamps: [now.addingTimeInterval(-60)],
+                now: now
+            ),
+            .proceed(launchCountInWindow: 2)
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.restartGuardDecision(
+                previousLaunchTimestamps: twoPrior,
+                now: now
+            ),
+            .blocked(launchCountInWindow: 3)
+        )
+    }
+
+    func testRestartGuardIgnoresLaunchesOutsideTheWindow() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let stale = (1...5).map { now.addingTimeInterval(-400 - Double($0)) }
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.restartGuardDecision(
+                previousLaunchTimestamps: stale,
+                now: now
+            ),
+            .proceed(launchCountInWindow: 1)
+        )
+    }
+
+    func testRestartGuardIgnoresFutureTimestamps() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        // A clock jump must not be able to manufacture an immediate block.
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.restartGuardDecision(
+                previousLaunchTimestamps: [now.addingTimeInterval(600)],
+                now: now
+            ),
+            .proceed(launchCountInWindow: 1)
+        )
+    }
+
+    func testPrunedLaunchTimestampsStayInsideTheWindow() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let kept = TinyBuddyResidentAgentPolicy.prunedLaunchTimestamps(
+            [
+                now.addingTimeInterval(-30),
+                now.addingTimeInterval(-600),
+                now.addingTimeInterval(30),
+                now,
+            ],
+            now: now
+        )
+        XCTAssertEqual(kept, [now.addingTimeInterval(-30), now])
+    }
+
+    // MARK: - Exit semantics
+
+    func testGracefulExitIsNeverRevived() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.relaunchExpectation(for: .graceful),
+            .noRelaunch
+        )
+        XCTAssertEqual(TinyBuddyResidentAgentPolicy.exitStatus(for: .graceful), 0)
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.recordedDataSourceState(for: .graceful),
+            .stoppedByUser
+        )
+    }
+
+    func testCrashIsRestartedAfterThrottle() {
+        for cause in [
+            TinyBuddyResidentAgentPolicy.TerminationCause.uncaughtSignal,
+            .watchdog,
+        ] {
+            XCTAssertEqual(
+                TinyBuddyResidentAgentPolicy.relaunchExpectation(for: cause),
+                .relaunchAfterThrottle
+            )
+            XCTAssertNotEqual(TinyBuddyResidentAgentPolicy.exitStatus(for: cause), 0)
+            XCTAssertNil(TinyBuddyResidentAgentPolicy.recordedDataSourceState(for: cause))
+        }
+    }
+
+    func testHandoverExitsCleanlyAndDoesNotClaimAUserQuit() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.relaunchExpectation(for: .handover),
+            .noRelaunch
+        )
+        XCTAssertEqual(TinyBuddyResidentAgentPolicy.exitStatus(for: .handover), 0)
+        // The app is not stopping, so `stoppedByUser` would be a lie.
+        XCTAssertNil(TinyBuddyResidentAgentPolicy.recordedDataSourceState(for: .handover))
+        XCTAssertTrue(TinyBuddyResidentAgentPolicy.clearsRestartWindow(for: .handover))
+    }
+
+    func testOnlyIntentionalExitsClearTheRestartWindow() {
+        XCTAssertTrue(TinyBuddyResidentAgentPolicy.clearsRestartWindow(for: .graceful))
+        XCTAssertTrue(TinyBuddyResidentAgentPolicy.clearsRestartWindow(for: .handover))
+        XCTAssertFalse(TinyBuddyResidentAgentPolicy.clearsRestartWindow(for: .uncaughtSignal))
+        XCTAssertFalse(TinyBuddyResidentAgentPolicy.clearsRestartWindow(for: .watchdog))
+    }
+
+    // MARK: - Launch source
+
+    func testLaunchSourceComesFromTheJobLabel() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.launchSource(
+                xpcServiceName: TinyBuddyResidentAgentPolicy.label
+            ),
+            .agent
+        )
+        // LaunchServices launches carry an `application.` service name and are
+        // still parented by launchd, so the parent pid proves nothing.
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.launchSource(
+                xpcServiceName: "application.com.ryukeili.TinyBuddy.379048588.BB489D1A"
+            ),
+            .user
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.launchSource(xpcServiceName: nil),
+            .unknown
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.launchSource(xpcServiceName: ""),
+            .unknown
+        )
+    }
+
+    // MARK: - Supervision handover
+
+    func testAgentLaunchedInstanceNeverHandsOver() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.handoverDecision(
+                launchSource: .agent,
+                agentStatus: .enabled,
+                lastHandoverAt: nil,
+                now: Date(timeIntervalSince1970: 1_700_000_000)
+            ),
+            .runUnderAgent
+        )
+    }
+
+    func testUserLaunchHandsOverWhenTheAgentIsEnabled() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.handoverDecision(
+                launchSource: .user,
+                agentStatus: .enabled,
+                lastHandoverAt: nil,
+                now: Date(timeIntervalSince1970: 1_700_000_000)
+            ),
+            .handOverToAgent
+        )
+    }
+
+    func testHandoverNeedsAnEnabledAgent() {
+        for status in [
+            TinyBuddyResidentAgentStatus.notRegistered,
+            .requiresApproval,
+            .notFound,
+            .error,
+            .unavailable,
+        ] {
+            XCTAssertEqual(
+                TinyBuddyResidentAgentPolicy.handoverDecision(
+                    launchSource: .user,
+                    agentStatus: status,
+                    lastHandoverAt: nil,
+                    now: Date(timeIntervalSince1970: 1_700_000_000)
+                ),
+                .runUnsupervised(reason: "agent-not-enabled")
+            )
+        }
+    }
+
+    func testRecentHandoverAttemptBoundsTheLoop() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.handoverDecision(
+                launchSource: .user,
+                agentStatus: .enabled,
+                lastHandoverAt: now.addingTimeInterval(-60),
+                now: now
+            ),
+            .runUnsupervised(reason: "handover-recently-attempted")
+        )
+        // Past the spacing the handover is attempted again.
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.handoverDecision(
+                launchSource: .user,
+                agentStatus: .enabled,
+                lastHandoverAt: now.addingTimeInterval(
+                    -TinyBuddyResidentAgentPolicy.handoverRetryInterval - 1
+                ),
+                now: now
+            ),
+            .handOverToAgent
+        )
+    }
+}

@@ -238,6 +238,79 @@ final class TinyBuddyLoginItemManagerTests: XCTestCase {
         // non-enabled and the access must not crash or hit register/unregister.
         XCTAssertEqual(TinyBuddyLoginItemManager.shared.isEnabled, false)
     }
+
+    // MARK: - Resident agent wiring
+
+    /// Source contract: the toggle now drives the embedded resident LaunchAgent
+    /// through the install-path gate, not `SMAppService.mainApp`. The gate is
+    /// the only place that may register, so a DerivedData build can never leave
+    /// a launchd job pointing at a temporary executable.
+    func testDefaultRegistrationTargetsTheResidentAgent() throws {
+        let source = try loginItemManagerSource()
+
+        XCTAssertTrue(source.contains("try TinyBuddyResidentAgentGate.live().register()"))
+        XCTAssertTrue(source.contains("try TinyBuddyResidentAgentGate.live().unregister()"))
+        XCTAssertTrue(source.contains("TinyBuddyResidentAgentGate.live().status()"))
+        XCTAssertFalse(
+            source.contains("SMAppService.mainApp.register()"),
+            "the mainApp login item must not be re-registered"
+        )
+        XCTAssertFalse(source.contains("SMAppService.mainApp.unregister()"))
+        XCTAssertFalse(source.contains("SMAppService.mainApp.status"))
+    }
+
+    /// The gate refuses to register from a build directory, and removes a
+    /// registration left behind by one. Only the unregister path is allowed to
+    /// run outside the install directory.
+    func testGateRegistersOnlyFromTheInstallDirectory() {
+        let buildProduct = TinyBuddyResidentAgentGate.live(
+            bundle: .main,
+            installDirectory: "/Applications"
+        )
+        XCTAssertFalse(buildProduct.isInstalledBundle())
+
+        let installed = TinyBuddyResidentAgentGate.live(
+            bundle: .main,
+            installDirectory: {
+                // The test runner's bundle sits somewhere else entirely, so an
+                // install directory equal to its parent is the installed case.
+                URL(fileURLWithPath: Bundle.main.bundlePath)
+                    .deletingLastPathComponent()
+                    .path
+            }()
+        )
+        XCTAssertEqual(
+            installed.isInstalledBundle(),
+            Bundle.main.bundlePath.hasSuffix(".app"),
+            "install scope is decided by the parent directory, nothing else"
+        )
+    }
+
+    /// A test runner is not an app bundle, so the agent service cannot be built
+    /// and the gate reports `unavailable` instead of pretending to be enabled.
+    func testUnbundledProcessReportsUnavailable() {
+        let gate = TinyBuddyResidentAgentGate.live(
+            bundle: .main,
+            installDirectory: "/Applications"
+        )
+        XCTAssertEqual(gate.status(), .unavailable)
+    }
+
+    private func loginItemManagerSource() throws -> String {
+        try String(
+            contentsOf: repositoryURL.appendingPathComponent(
+                "Sources/TinyBuddy/TinyBuddyLoginItemManager.swift"
+            ),
+            encoding: .utf8
+        )
+    }
+
+    private var repositoryURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
 }
 
 @MainActor

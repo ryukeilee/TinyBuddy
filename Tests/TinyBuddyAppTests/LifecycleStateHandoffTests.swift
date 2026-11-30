@@ -91,15 +91,17 @@ final class LifecycleStateHandoffTests: XCTestCase {
         let configStart = try XCTUnwrap(deferredStartup.range(of: "configCoordinator.start()"))
         let rootsReconcile = try XCTUnwrap(deferredStartup.range(of: "configCoordinator.reconcilePersistedScanRoots()"))
         let loginRefresh = try XCTUnwrap(deferredStartup.range(of: "loginItemManager.refreshStatus()"))
-        let loginRepair = try XCTUnwrap(deferredStartup.range(of: "loginItemManager.recoverIfNeeded("))
+        let registrationSync = try XCTUnwrap(
+            deferredStartup.range(of: "residentAgentController.synchronizeRegistration(")
+        )
         let loginReconcile = try XCTUnwrap(deferredStartup.range(of: "configCoordinator.reconcileLaunchAtLoginIntent()"))
         let refreshStart = try XCTUnwrap(deferredStartup.range(of: "gitActivityRefreshCoordinator.start("))
         let currentDayArchive = try XCTUnwrap(deferredStartup.range(of: "historyArchivalCoordinator.runAtLaunch()"))
 
         XCTAssertLessThan(configStart.lowerBound, rootsReconcile.lowerBound)
         XCTAssertLessThan(rootsReconcile.lowerBound, loginRefresh.lowerBound)
-        XCTAssertLessThan(loginRefresh.lowerBound, loginRepair.lowerBound)
-        XCTAssertLessThan(loginRepair.lowerBound, loginReconcile.lowerBound)
+        XCTAssertLessThan(loginRefresh.lowerBound, registrationSync.lowerBound)
+        XCTAssertLessThan(registrationSync.lowerBound, loginReconcile.lowerBound)
         XCTAssertLessThan(loginReconcile.lowerBound, refreshStart.lowerBound)
         XCTAssertLessThan(refreshStart.lowerBound, currentDayArchive.lowerBound)
     }
@@ -309,6 +311,96 @@ final class LifecycleStateHandoffTests: XCTestCase {
         let start = try XCTUnwrap(source.range(of: method))
         let end = try XCTUnwrap(source.range(of: nextMethod))
         return source[start.lowerBound..<end.lowerBound]
+    }
+
+    // MARK: - Residency lifecycle assertions
+
+    /// App Nap / automatic termination must be suppressed for the whole primary
+    /// instance, and released only after the final durable write. Without the
+    /// assertion the day-boundary timer can be coalesced while the HUD is
+    /// hidden, which is exactly the "stale widget" symptom residency fixes.
+    func testResidencyActivityAssertionsSpanThePrimaryInstance() throws {
+        let app = try appSource()
+        let controller = try controllerSource()
+
+        // The assertion is taken after becoming primary (a secondary exits
+        // immediately and must never hold an activity token) and before the
+        // expensive startup work that the crash-loop guard protects.
+        let launch = try launchBlock(in: app)
+        let primaryGuard = try XCTUnwrap(launch.range(of: "guard role == .primary"))
+        let beginCall = try XCTUnwrap(launch.range(of: "startResidentDataSource()"))
+        XCTAssertGreaterThan(beginCall.lowerBound, primaryGuard.lowerBound)
+
+        let startResidency = try methodBlock(
+            named: "private func startResidentDataSource()",
+            next: "private func requestResidencyHandoverIfNeeded()",
+            in: app
+        )
+        XCTAssertTrue(startResidency.contains("residentActivityHandle.begin()"))
+        XCTAssertTrue(startResidency.contains("prepareLaunch(launchSource: launchSource)"))
+
+        // The handle disables App Nap, automatic termination and sudden
+        // termination, and never asks to keep the Mac awake.
+        XCTAssertTrue(controller.contains("beginActivity(options: $0, reason: $1)"))
+        XCTAssertTrue(controller.contains(".automaticTerminationDisabled"))
+        XCTAssertTrue(controller.contains(".suddenTerminationDisabled"))
+        XCTAssertTrue(controller.contains("disableAutomaticTermination(reason)"))
+        XCTAssertTrue(controller.contains("disableSuddenTermination()"))
+        XCTAssertFalse(controller.contains("idleSystemSleepDisabled"))
+        XCTAssertFalse(controller.contains("preventUserIdleSystemSleep"))
+
+        // Released last, after the final snapshot commit and archive.
+        let terminate = try terminationBlock(in: app)
+        let cancel = try XCTUnwrap(terminate.range(of: "terminationSignalSource?.cancel()"))
+        let end = try XCTUnwrap(terminate.range(of: "residentActivityHandle.end()"))
+        XCTAssertGreaterThan(end.lowerBound, cancel.lowerBound)
+        let archive = try XCTUnwrap(
+            terminate.range(of: "historyArchivalCoordinator.handleTermination()")
+        )
+        XCTAssertGreaterThan(end.lowerBound, archive.lowerBound)
+    }
+
+    /// The residency record is written before any other termination work, so a
+    /// quit that dies mid-shutdown still explains itself to the Widget.
+    func testTerminationRecordsResidencySemanticsFirst() throws {
+        let app = try appSource()
+        let terminate = try terminationBlock(in: app)
+
+        let record = try XCTUnwrap(terminate.range(of: "recordTermination(cause: terminationCause)"))
+        let finalize = try XCTUnwrap(terminate.range(of: "focusSessionBridge?.handleTerminate()"))
+        let relinquish = try XCTUnwrap(terminate.range(of: "relinquishOwnership"))
+        XCTAssertLessThan(record.lowerBound, finalize.lowerBound)
+        XCTAssertLessThan(record.lowerBound, relinquish.lowerBound)
+        // A graceful quit is the default; only a pending handover overrides it.
+        XCTAssertTrue(terminate.contains("isResidencyHandoverPending ? .handover : .graceful"))
+        // The handover boot request is the last thing the process does.
+        let takeover = try XCTUnwrap(terminate.range(of: "requestLaunchdTakeover()"))
+        XCTAssertGreaterThan(takeover.lowerBound, relinquish.lowerBound)
+    }
+
+    /// Registration and repair happen in the deferred-startup phase, through the
+    /// single controller authority rather than a second repair lane.
+    func testRegistrationIsOwnedByTheResidentAgentController() throws {
+        let app = try appSource()
+        let deferred = try deferredStartupBlock(in: app)
+
+        XCTAssertTrue(deferred.contains("residentAgentController.synchronizeRegistration("))
+        XCTAssertFalse(deferred.contains("recoverIfNeeded("))
+        XCTAssertTrue(deferred.contains("requestResidencyHandoverIfNeeded()"))
+        // A build-directory launch unregisters the agent on purpose, so its
+        // "not registered" status must never be folded back into user intent.
+        XCTAssertTrue(deferred.contains("if shouldReconcileLaunchAtLoginIntent {"))
+        XCTAssertTrue(app.contains("private var shouldReconcileLaunchAtLoginIntent: Bool"))
+        XCTAssertTrue(app.contains("self.shouldReconcileLaunchAtLoginIntent else { return }"))
+    }
+
+    private func controllerSource() throws -> String {
+        try String(
+            contentsOf: repositoryURL.appendingPathComponent(
+                "Sources/TinyBuddy/TinyBuddyResidentAgentController.swift"
+            ),
+            encoding: .utf8
+        )
     }
 
     private func appSource() throws -> String {
