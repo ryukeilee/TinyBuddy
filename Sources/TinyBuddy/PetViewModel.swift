@@ -822,9 +822,7 @@ final class PetViewModel: ObservableObject {
             for: checkpoint.assessment.state,
             preserving: record.dataSourceState
         )
-        if residencyRecordStore.save(record) {
-            _ = residencyRecordStore.flush()
-        }
+        _ = residencyRecordStore.save(record)
         latestResidentDataFreshnessAssessment = checkpoint.assessment
         refreshResidentDataFreshnessSummary()
     }
@@ -852,9 +850,7 @@ final class PetViewModel: ObservableObject {
         var record = existing
         record.lastCommittedDayIdentifier = dayIdentifier
         record.lastCommittedRevision = revision
-        if residencyRecordStore.save(record) {
-            _ = residencyRecordStore.flush()
-        }
+        _ = residencyRecordStore.save(record)
     }
 
     private func refreshResidentDataFreshnessSummary() {
@@ -864,8 +860,21 @@ final class PetViewModel: ObservableObject {
             }
             return
         }
+        let currentDayIdentifier = timeEnvironment.capture()?.dayIdentifier
+        let committedSnapshot = combinedSnapshotStore.readValidated().snapshot
+        let hasCurrentDaySnapshot = currentDayIdentifier.map { dayIdentifier in
+            committedSnapshot?.dayIdentifier == dayIdentifier
+        } ?? false
+        let committedRevision = hasCurrentDaySnapshot
+            ? committedSnapshot.flatMap { Int(exactly: $0.revision) }
+            : nil
+        let revalidatedAssessment = TinyBuddyResidentDataFreshnessPolicy.revalidatingSnapshotPresence(
+            assessment,
+            hasCurrentDaySnapshot: hasCurrentDaySnapshot,
+            committedRevision: committedRevision
+        )
         let nextSummary = TinyBuddyResidentDataFreshnessPolicy.diagnosticSummary(
-            for: assessment,
+            for: revalidatedAssessment,
             residency: residencyRecordStore.loadRecord()
         )
         if residentDataFreshnessSummary != nextSummary {

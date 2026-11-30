@@ -289,7 +289,9 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
         )
 
         let summary = try XCTUnwrap(harness.viewModel.residentDataFreshnessSummary)
-        XCTAssertTrue(summary.contains("数据源 阻断"))
+        XCTAssertTrue(summary.contains("数据源 降级"))
+        XCTAssertTrue(summary.contains("今日快照已提交"))
+        XCTAssertFalse(summary.contains("今日快照缺失"))
         XCTAssertFalse(summary.contains("/"))
         XCTAssertFalse(summary.contains("file://"))
         XCTAssertFalse(summary.contains("/Users/"))
@@ -407,6 +409,61 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
         XCTAssertEqual(finalRecord.lastBoundaryCheckAt, today)
     }
 
+    func testBlockedCheckpointSummaryRevalidatesAfterRolloverCommit() async throws {
+        let yesterday = makeDate(year: 2026, month: 7, day: 3, hour: 23, minute: 59)
+        let harness = makeHarness(now: yesterday)
+        defer { harness.cleanup() }
+        let today = makeDate(year: 2026, month: 7, day: 4, hour: 0, minute: 1)
+        harness.clock.set(today)
+
+        await postCheckpoint(
+            makeCheckpoint(
+                trigger: .wake,
+                state: .blocked,
+                dayIdentifier: harness.dayIdentifier,
+                to: harness
+            ),
+            to: harness
+        )
+        let preCommitSummary = try XCTUnwrap(harness.viewModel.residentDataFreshnessSummary)
+        XCTAssertTrue(preCommitSummary.contains("数据源 阻断"))
+        XCTAssertTrue(preCommitSummary.contains("今日快照缺失"))
+        XCTAssertFalse(preCommitSummary.contains("/"))
+        let checkpointRecord = try XCTUnwrap(harness.residencyRecordStore.loadRecord())
+        XCTAssertNil(checkpointRecord.lastCommittedDayIdentifier)
+        XCTAssertEqual(checkpointRecord.lastBoundaryCheckAt, today)
+
+        let todaySnapshot = TinyBuddySnapshot(
+            status: harness.viewModel.status,
+            stats: DailyStats(
+                dayIdentifier: harness.dayIdentifier,
+                focusCount: 0,
+                completionCount: 0
+            )
+        )
+        let update = harness.combinedSnapshotStore.updateActivitySlice(
+            GitTodayActivitySnapshot(focusBlockCount: 0, commitCount: 1),
+            activityRevision: 1,
+            fallbackSnapshot: todaySnapshot
+        )
+        XCTAssertTrue(update.didPersist)
+        let committedToday = try XCTUnwrap(update.snapshot)
+        await postCommittedSnapshot(to: harness, generation: 1, sequence: 1)
+
+        let summary = try XCTUnwrap(harness.viewModel.residentDataFreshnessSummary)
+        XCTAssertTrue(summary.contains("数据源 降级"))
+        XCTAssertTrue(summary.contains("今日快照已提交 rev \(Int(committedToday.revision))"))
+        XCTAssertFalse(summary.contains("数据源 阻断"))
+        XCTAssertFalse(summary.contains("今日快照缺失"))
+        XCTAssertFalse(summary.contains("边界补刷"))
+        XCTAssertFalse(summary.contains("/"))
+        let record = try XCTUnwrap(harness.residencyRecordStore.loadRecord())
+        XCTAssertEqual(record.lastCommittedDayIdentifier, harness.dayIdentifier)
+        XCTAssertEqual(record.lastCommittedRevision, Int(committedToday.revision))
+        XCTAssertEqual(record.lastBoundaryCheckAt, today)
+        XCTAssertEqual(record.dataSourceState, .degraded)
+    }
+
     func testFailedAndSkippedRefreshStatusesDoNotBlockTimeEnvironmentCommit() async throws {
         for outcome in [GitActivityRefreshOutcome.failed, .skipped] {
             let yesterday = makeDate(year: 2026, month: 7, day: 3, hour: 23, minute: 59)
@@ -459,9 +516,14 @@ final class TinyBuddyResidentDataFreshnessTests: XCTestCase {
             XCTAssertEqual(committedToday.dayIdentifier, harness.dayIdentifier)
             XCTAssertGreaterThan(committedToday.revision, previousSnapshot.revision)
             XCTAssertEqual(harness.viewModel.refreshDiagnostics.outcome, outcome)
+            let summary = try XCTUnwrap(harness.viewModel.residentDataFreshnessSummary)
+            XCTAssertTrue(summary.contains("数据源 降级"))
             XCTAssertTrue(
-                harness.viewModel.residentDataFreshnessSummary?.contains("数据源 阻断") == true
+                summary.contains("今日快照已提交 rev \(Int(committedToday.revision))")
             )
+            XCTAssertFalse(summary.contains("数据源 阻断"))
+            XCTAssertFalse(summary.contains("今日快照缺失"))
+            XCTAssertFalse(summary.contains("/"))
         }
     }
 
