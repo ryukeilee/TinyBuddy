@@ -29,6 +29,10 @@ targets:
       - path: Resources/TinyBuddyApp/Assets.xcassets
       - path: script/update_git_completion_count.sh
         buildPhase: resources
+      # Referenced by "Embed Resident LaunchAgent" below; deliberately not a
+      # bundle resource (the agent plist must live in Contents/Library/LaunchAgents).
+      - path: Resources/TinyBuddyApp/LaunchAgents/com.ryukeili.TinyBuddy.resident.plist
+        buildPhase: none
     info:
       path: Resources/TinyBuddyApp/Info.plist
       properties:
@@ -53,6 +57,23 @@ targets:
         ENABLE_APP_SANDBOX: YES
         REGISTER_APP_GROUPS: YES
     postCompileScripts:
+      - name: Embed Resident LaunchAgent
+        basedOnDependencyAnalysis: false
+        script: |
+          # SMAppService.agent(plistName:) only accepts an agent property list
+          # sealed inside the app bundle at Contents/Library/LaunchAgents.
+          # Copying here (a pre-signing phase) keeps the plist part of the
+          # signature and keeps BundleProgram = Contents/MacOS/TinyBuddy
+          # resolving in both DerivedData and /Applications.
+          AGENT_SOURCE="$SRCROOT/Resources/TinyBuddyApp/LaunchAgents/com.ryukeili.TinyBuddy.resident.plist"
+          AGENT_DESTINATION_DIR="$TARGET_BUILD_DIR/$WRAPPER_NAME/Contents/Library/LaunchAgents"
+          if [ ! -f "$AGENT_SOURCE" ]; then
+            echo "error: missing resident agent plist at $AGENT_SOURCE" >&2
+            exit 1
+          fi
+          /bin/mkdir -p "$AGENT_DESTINATION_DIR"
+          /bin/cp -f "$AGENT_SOURCE" "$AGENT_DESTINATION_DIR/"
+          /usr/bin/plutil -lint "$AGENT_DESTINATION_DIR/com.ryukeili.TinyBuddy.resident.plist" > /dev/null
       - name: Clear Signing Metadata
         basedOnDependencyAnalysis: false
         script: |

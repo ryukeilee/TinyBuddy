@@ -237,6 +237,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hasStartedGitActivityRefresh = false
     private var hasPendingStartupWidgetReload = false
     private var isTerminating = false
+    /// Set when this termination is a launchd supervision handover rather than
+    /// a user quit; it decides the termination cause and the non-zero exit.
+    private var isResidencyHandoverPending = false
     private lazy var resetExecutionCoordinator = TinyBuddyResetExecutionCoordinator(
         quiesceRuntime: { [weak self] in
             self?.quiesceRuntimeForReset()
@@ -266,6 +269,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timeEnvironment: timeEnvironment
     )
     private lazy var combinedSnapshotStore = dailyStatsStore.makeCombinedSnapshotStore()
+    /// Owns the resident data source: the embedded LaunchAgent registration,
+    /// the `tinybuddy.residency.v1` record, and the restart-loop guard. The app
+    /// remains the only writer of the combined snapshot; residency only makes
+    /// sure the process keeps running so the Widget always has today's data.
+    private lazy var residentAgentController = TinyBuddyResidentAgentController(
+        gate: TinyBuddyResidentAgentGate.live(),
+        snapshotProvider: { [weak self] in
+            guard let snapshot = self?.combinedSnapshotStore.readValidated().snapshot else {
+                return nil
+            }
+            return (snapshot.dayIdentifier, snapshot.revision)
+        }
+    )
+    /// Holds the App Nap / automatic-termination assertions for the lifetime of
+    /// the primary instance. Released on the termination path so a quit is not
+    /// fought by the runtime.
+    private lazy var residentActivityHandle = TinyBuddyResidentActivityHandle()
     /// Archives per-day snapshots and runs the storage cleanup flow across
     /// launch, cross-day transitions, snapshot commits, termination, and
     /// disk-pressure events. Never blocks or fails HUD/history/Widget reads.
@@ -574,6 +594,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         source.resume()
     }
 
+    /// Starts the resident data source for the primary instance.
+    ///
+    /// Residency is not a new writer and not a new data path: it only keeps the
+    /// single app process alive so the Widget always has today's committed
+    /// snapshot. Three things happen here, in order:
+    ///
+    /// 1. Hold the App Nap / automatic-termination assertions. Without them an
+    ///    accessory app's day-boundary timer can be coalesced by the system and
+    ///    the rollover lands minutes (or hours) late while the HUD is hidden.
+    /// 2. Record the launch in `tinybuddy.residency.v1` and apply the restart
+    ///    guard. The guard is evaluated before any expensive startup work so a
+    ///    crash loop stops on the first launch that exceeds the budget instead
+    ///    of starting Git subprocesses and timers again.
+    /// 3. Start the heartbeat and day-boundary checkpoints.
+    ///
+    /// A tripped guard records `residencyBlocked` and exits 0, so launchd's
+    /// `KeepAlive = { SuccessfulExit = false }` policy stops restarting the
+    /// process; recovery is the next manual launch or the next login.
+    private func startResidentDataSource() {
+        residentActivityHandle.begin()
+        let launchSource = TinyBuddyResidentAgentPolicy.launchSource(
+            xpcServiceName: ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]
+        )
+        switch residentAgentController.prepareLaunch(launchSource: launchSource) {
+        case .proceed:
+            residentAgentController.startHeartbeatObservers()
+        case .haltCrashLoop:
+            tinyBuddyStartupLogger.error(
+                "Resident launch guard halted startup after repeated restarts"
+            )
+            // `.crashLoopHalted`, not `.graceful`: the record must keep the
+            // `blocked` state the guard just wrote instead of claiming the user
+            // quit. Exit 0 so launchd does not revive the loop.
+            residentAgentController.recordTermination(cause: .crashLoopHalted)
+            residentActivityHandle.end()
+            Darwin.exit(TinyBuddyResidentAgentPolicy.exitStatus(for: .crashLoopHalted))
+        }
+    }
+
+    /// launchd only supervises the instance it spawned itself. When this launch
+    /// came from LaunchServices (a fresh registration, or a manual launch after
+    /// a quit), the `RunAtLoad` spawn can only ever be a secondary that exits 0,
+    /// which leaves the surviving primary unprotected — so `kill -9` would not
+    /// be recovered. The handover terminates this process *after* the
+    /// termination path starts the job explicitly, which it can do because
+    /// ownership is relinquished first. Bounded by
+    /// `TinyBuddyResidentAgentPolicy.handoverRetryInterval`.
+    private func requestResidencyHandoverIfNeeded() {
+        let launchSource = TinyBuddyResidentAgentPolicy.launchSource(
+            xpcServiceName: ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]
+        )
+        guard case .handOverToAgent = residentAgentController.handoverDecision(
+            launchSource: launchSource
+        ) else { return }
+        isResidencyHandoverPending = true
+        tinyBuddyStartupLogger.notice(
+            "Resident residency handover to launchd agent requested"
+        )
+        NSApp.terminate(nil)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let resetRecoveryError {
             NSApp.setActivationPolicy(.regular)
@@ -602,6 +683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Darwin.exit(0)
         }
 
+        startResidentDataSource()
         installTerminationSignalHandlers()
         TinyBuddyHUDPresentationGate.shared.installVisibleReadyHandler { [weak self] in
             self?.hudDidBecomeReady()
@@ -790,20 +872,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configCoordinator.reconcilePersistedScanRoots()
 
         // SMAppService status and repair are best-effort and independent of
-        // the first HUD state. Keep them in the same startup order and fold
-        // the actual result back into the persisted intent.
+        // the first HUD state. The resident agent controller is the single
+        // authority: it enforces the install-path rule (a DerivedData build
+        // never owns the job), repairs a stale registration at most once, and
+        // records the outcome in `tinybuddy.residency.v1` for diagnostics.
         let loginItemManager = TinyBuddyLoginItemManager.shared
         loginItemManager.refreshStatus()
-        do {
-            try loginItemManager.recoverIfNeeded(
-                intentEnabled: configCoordinator.currentConfig()?.launchAtLoginEnabled ?? false
-            )
-        } catch {
-            tinyBuddyStartupLogger.error(
-                "login item recovery failed reason=\(error.localizedDescription, privacy: .public)"
-            )
+        let registrationOutcome = residentAgentController.synchronizeRegistration(
+            intentEnabled: configCoordinator.currentConfig()?.launchAtLoginEnabled ?? false
+        )
+        tinyBuddyStartupLogger.notice(
+            "Resident agent registration outcome=\(String(describing: registrationOutcome), privacy: .public)"
+        )
+        // Fold the actual state back into the persisted intent through the same
+        // coalesced path as before; the manager call above is idempotent.
+        loginItemManager.refreshStatus()
+        if shouldReconcileLaunchAtLoginIntent {
+            configCoordinator.reconcileLaunchAtLoginIntent()
         }
-        configCoordinator.reconcileLaunchAtLoginIntent()
+        // Retire the legacy `SMAppService.mainApp` login item only after the
+        // agent is confirmed enabled, so a failed or approval-pending
+        // registration never leaves the user with no start-at-login path.
+        residentAgentController.migrateMainAppLoginItemIfNeeded()
+        requestResidencyHandoverIfNeeded()
 
         gitActivityRefreshCoordinator.start(
             isApplicationActive: NSApp.isActive,
@@ -1282,14 +1373,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // settings view onAppear) folds back into the persisted intent.
         authorizationCommandObservers.append(
             observeAuthorizationCommand(named: .tinyBuddyLoginItemStatusDidChange) { [weak self] in
-                self?.configCoordinator.reconcileLaunchAtLoginIntent()
+                guard let self, self.shouldReconcileLaunchAtLoginIntent else { return }
+                self.configCoordinator.reconcileLaunchAtLoginIntent()
             }
         )
+    }
+
+    /// The settings toggle persists the intent through a 0.3 s coalesced write,
+    /// so the handover deliberately waits for it to land before terminating.
+    /// A handover finalizes the open focus session at the exit moment, so
+    /// turning residency on from settings ends an active session — correct
+    /// given `reconcileOnLoad` would otherwise label it a crash recovery, and
+    /// self-correcting if the user toggles it off inside the wait, because
+    /// `handoverDecision` re-reads the live agent status.
+    private func scheduleResidencyHandoverAfterIntentPersists() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, !self.isTerminating, !self.isPerformingReset else { return }
+            self.requestResidencyHandoverIfNeeded()
+        }
+    }
+
+    /// A build-directory launch unregisters the resident agent on purpose (the
+    /// job would point at a temporary executable), so its `.notRegistered`
+    /// status says nothing about what the user asked for. Folding that state
+    /// back would silently switch "launch at login" off for anyone who runs the
+    /// app from DerivedData, so intent reconciliation is install-scope only.
+    private var shouldReconcileLaunchAtLoginIntent: Bool {
+        TinyBuddyResidentAgentPolicy.isInstalledBundlePath(Bundle.main.bundlePath)
     }
 
     private func handleLaunchAtLoginChangeRequested(enabled: Bool) {
         do {
             try configCoordinator.proposeLaunchAtLoginChange(enabled)
+            if enabled {
+                // Registering the agent does not make *this* process the job's
+                // child, so `kill -9` would still not be recovered. Hand over
+                // once, after the coalesced intent write has landed, so
+                // residency is real for the rest of the session instead of only
+                // from the next launch.
+                scheduleResidencyHandoverAfterIntentPersists()
+            }
         } catch {
             // The settings view already surfaced the failure; only the
             // persisted intent must not move.
@@ -1301,6 +1424,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        // Record the exit semantics before anything else: a graceful quit is
+        // recorded as `stoppedByUser` and flushed synchronously so the Widget
+        // and the next launch can explain a snapshot that stops moving. The
+        // resident agent stays registered; only the next login starts it again.
+        // A handover is not a user quit: the app is only handing supervision to
+        // launchd, so it must not record `stoppedByUser`.
+        let terminationCause: TinyBuddyResidentAgentPolicy.TerminationCause =
+            isResidencyHandoverPending ? .handover : .graceful
+        residentAgentController.recordTermination(cause: terminationCause)
+        residentAgentController.stopHeartbeatObservers()
         startupProjectIdentityAutoMergeCompletion.wait()
         // Relinquish primary instance ownership so the next launch can claim it.
         TinyBuddyInstanceCoordinator.shared.relinquishOwnership(
@@ -1327,6 +1460,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // session journal has already been removed and the engine must not
         // finalize (and thereby recreate) pre-reset sessions.
         if !isPerformingReset {
+            // A handover still finalizes here: `reconcileOnLoad` has no handover
+            // path and would close the journal entry as a crash recovery, and a
+            // skipped flush would leave a failed takeover showing "focusing"
+            // forever. The exit moment is also the honest session end.
             focusSessionBridge?.handleTerminate()
             // The finalize publication is normally delivered through an async
             // main-queue callback that is not guaranteed to run before the
@@ -1346,6 +1483,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         terminationSignalSource?.cancel()
         terminationSignalSource = nil
         signal(SIGTERM, SIG_DFL)
+        // Released last: sudden termination must stay disabled until the final
+        // snapshot commit and archive above have completed.
+        residentActivityHandle.end()
+        if isResidencyHandoverPending {
+            // Last action of the process. `KeepAlive` only reacts to the exit of
+            // the job's *own* child, so the job has to be started explicitly;
+            // ownership is already relinquished and every durable write is done,
+            // which lets the new instance claim primary immediately.
+            residentAgentController.requestLaunchdTakeover()
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
