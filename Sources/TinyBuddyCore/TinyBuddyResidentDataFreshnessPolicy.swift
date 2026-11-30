@@ -117,7 +117,7 @@ public struct TinyBuddyResidentDataFreshnessAssessment: Equatable, Sendable {
         let revision = committedRevision.map(String.init) ?? "none"
         return "freshness=\(state.rawValue) daySnapshot=\(hasCurrentDaySnapshot ? "committed" : "missing")"
             + " age=\(age) budget=\(Int(freshnessBudget.rounded()))"
-            + " revision=\(revision) refresh=\(refresh.reason?.rawValue ?? "none")"
+            + " revision=\(revision) refreshDecision=\(refresh.reason?.rawValue ?? "none")"
     }
 }
 
@@ -168,25 +168,13 @@ public enum TinyBuddyResidentDataFreshnessPolicy {
         let budget = freshnessBudget(forThrottle: throttle)
         let hasCurrentDaySnapshot = input.committedDayIdentifier == input.dayIdentifier
         let age = input.lastSuccessfulRefreshAt.map { input.now.timeIntervalSince($0) }
-        let ageIsTrustworthy = age.map { $0 >= -futureSkewTolerance }
-
-        let state: TinyBuddyResidentDataFreshnessState
-        if !hasCurrentDaySnapshot {
-            state = .blocked
-        } else if age == nil {
-            // A committed snapshot with no successful refresh on record means
-            // the data came from somewhere this record cannot vouch for.
-            state = .degraded
-        } else if ageIsTrustworthy == false {
-            state = .degraded
-        } else if let age, age > budget {
-            state = .degraded
-        } else {
-            state = .healthy
-        }
 
         return TinyBuddyResidentDataFreshnessAssessment(
-            state: state,
+            state: state(
+                hasCurrentDaySnapshot: hasCurrentDaySnapshot,
+                successfulRefreshAge: age,
+                freshnessBudget: budget
+            ),
             refresh: refreshDecision(age: age, hasCurrentDaySnapshot: hasCurrentDaySnapshot, throttle: throttle, budget: budget),
             freshnessBudget: budget,
             successfulRefreshAge: age,
@@ -232,6 +220,51 @@ public enum TinyBuddyResidentDataFreshnessPolicy {
             return true
         }
         return elapsed >= throttle
+    }
+
+    /// The published verdict, recomputed after the snapshot-presence fact moved.
+    ///
+    /// A boundary or wake checkpoint is announced *before* the refresh it asks
+    /// for has committed today's snapshot. An observer that re-publishes the
+    /// verdict later (for example right after the rollover commit landed) must
+    /// not keep reporting the pre-refresh "no snapshot for today" state, or the
+    /// diagnostics line would contradict the record it just wrote. The refresh
+    /// decision is kept as the checkpoint's own record of what it asked for; it
+    /// is never presented as a refresh that happened.
+    public static func revalidatingSnapshotPresence(
+        _ assessment: TinyBuddyResidentDataFreshnessAssessment,
+        hasCurrentDaySnapshot: Bool,
+        committedRevision: Int?
+    ) -> TinyBuddyResidentDataFreshnessAssessment {
+        guard assessment.state != .unknown else { return assessment }
+        return TinyBuddyResidentDataFreshnessAssessment(
+            state: state(
+                hasCurrentDaySnapshot: hasCurrentDaySnapshot,
+                successfulRefreshAge: assessment.successfulRefreshAge,
+                freshnessBudget: assessment.freshnessBudget
+            ),
+            refresh: assessment.refresh,
+            freshnessBudget: assessment.freshnessBudget,
+            successfulRefreshAge: assessment.successfulRefreshAge,
+            hasCurrentDaySnapshot: hasCurrentDaySnapshot,
+            boundaryCheckIsDue: assessment.boundaryCheckIsDue,
+            committedRevision: committedRevision ?? assessment.committedRevision
+        )
+    }
+
+    private static func state(
+        hasCurrentDaySnapshot: Bool,
+        successfulRefreshAge: TimeInterval?,
+        freshnessBudget: TimeInterval
+    ) -> TinyBuddyResidentDataFreshnessState {
+        guard hasCurrentDaySnapshot else { return .blocked }
+        guard let successfulRefreshAge else {
+            // A committed snapshot with no successful refresh on record means
+            // the data came from somewhere this record cannot vouch for.
+            return .degraded
+        }
+        guard successfulRefreshAge >= -futureSkewTolerance else { return .degraded }
+        return successfulRefreshAge > freshnessBudget ? .degraded : .healthy
     }
 
     private static func refreshDecision(
@@ -320,9 +353,6 @@ public enum TinyBuddyResidentDataFreshnessPolicy {
             parts.append("最后成功刷新 \(ageText(age))")
         } else {
             parts.append("无成功刷新记录")
-        }
-        if let reason = assessment.refresh.reason {
-            parts.append("边界补刷 \(reason.rawValue)")
         }
         if let registration = residency?.agentRegistration {
             parts.append("常驻 \(registration.rawValue)")

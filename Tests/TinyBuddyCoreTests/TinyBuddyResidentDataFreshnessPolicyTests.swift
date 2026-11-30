@@ -338,7 +338,7 @@ final class TinyBuddyResidentDataFreshnessPolicyTests: XCTestCase {
 
         XCTAssertEqual(
             assessment.sanitizedDiagnosticLine,
-            "freshness=healthy daySnapshot=committed age=90 budget=600 revision=12 refresh=none"
+            "freshness=healthy daySnapshot=committed age=90 budget=600 revision=12 refreshDecision=none"
         )
         XCTAssertFalse(assessment.sanitizedDiagnosticLine.contains("/"))
     }
@@ -365,8 +365,81 @@ final class TinyBuddyResidentDataFreshnessPolicyTests: XCTestCase {
 
         XCTAssertTrue(summary.contains("数据源 阻断"))
         XCTAssertTrue(summary.contains("今日快照缺失"))
-        XCTAssertTrue(summary.contains("边界补刷 dayRollover"))
+        // A checkpoint's refresh decision is what it asked for, never a refresh
+        // that happened, so it must not be rendered as an accomplished fact.
+        XCTAssertFalse(summary.contains("边界补刷"))
         XCTAssertTrue(summary.contains("常驻 enabled"))
+    }
+
+    // MARK: - Snapshot-presence revalidation
+
+    func testRevalidatingPresenceTurnsAPreRefreshBlockedVerdictHealthy() {
+        let blocked = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-4 * 60),
+                throttle: 5 * 60,
+                committedDayIdentifier: otherDay,
+                committedRevision: 3
+            )
+        )
+        XCTAssertEqual(blocked.state, .blocked)
+
+        let rolledOver = TinyBuddyResidentDataFreshnessPolicy.revalidatingSnapshotPresence(
+            blocked,
+            hasCurrentDaySnapshot: true,
+            committedRevision: 4
+        )
+
+        XCTAssertEqual(rolledOver.state, .healthy)
+        XCTAssertTrue(rolledOver.hasCurrentDaySnapshot)
+        XCTAssertEqual(rolledOver.committedRevision, 4)
+        // The decision stays as the checkpoint's own record of what it asked
+        // for; only the verdict is recomputed.
+        XCTAssertEqual(rolledOver.refresh, .force(.dayRollover))
+        XCTAssertEqual(rolledOver.freshnessBudget, blocked.freshnessBudget)
+    }
+
+    func testRevalidatingPresenceDowngradesWhenTheRefreshIsStale() {
+        let stale = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-3 * 60 * 60),
+                throttle: 60 * 60,
+                committedDayIdentifier: day
+            )
+        )
+
+        XCTAssertEqual(stale.state, .degraded)
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.revalidatingSnapshotPresence(
+                stale,
+                hasCurrentDaySnapshot: true,
+                committedRevision: 9
+            ).state,
+            .degraded
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.revalidatingSnapshotPresence(
+                stale,
+                hasCurrentDaySnapshot: false,
+                committedRevision: nil
+            ).state,
+            .blocked
+        )
+    }
+
+    func testRevalidatingPresenceNeverInventsAVerdictForUnknownInput() {
+        let unknown = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(dayIdentifier: "not-a-day")
+        )
+
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.revalidatingSnapshotPresence(
+                unknown,
+                hasCurrentDaySnapshot: true,
+                committedRevision: 1
+            ),
+            unknown
+        )
     }
 
     func testDiagnosticSummaryUsesHourGranularityForLongAges() {
