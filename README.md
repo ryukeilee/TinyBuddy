@@ -152,7 +152,11 @@ snapshot writer:
   (`Contents/MacOS/TinyBuddy`) and adds no helper process, no second snapshot
   writer, and no extra entitlement. Registration is only allowed for a bundle
   that lives directly inside the install directory (default `/Applications`),
-  so a DerivedData build never owns the launchd job.
+  so a DerivedData build never owns the launchd job. Registration also follows
+  the persisted "Start at Login" intent: with that preference off the app does
+  not register the job, so residency evidence requires the preference to be on
+  (the release gates and `--status` fail with `hint=enable-start-at-login`,
+  while `script/tb-install.sh` warns instead of rolling back a good install).
 - **Exit semantics.** A graceful quit exits 0 and is never revived, so "Quit"
   means quit; an unsuccessful exit (crash, `SIGKILL`, watchdog) is restarted by
   launchd after `ThrottleInterval`. A bounded restart guard (3 launches inside
@@ -183,10 +187,15 @@ snapshot writer:
   | `--dry-run` | prints effective configuration and budgets, then exits |
   | `--help` | prints usage |
   | `--app PATH` | bundle under test (default: the installed bundle) |
+  | `--verifier PATH` | shared snapshot verifier; without it (and without `TINYBUDDY_RELEASE_VERIFIER_BINARY`) `--status` builds `TinyBuddyReleaseVerifier` into the package scratch path |
 
   Exit status: `0` all assertions passed, `1` an assertion failed, `2` usage
-  error. `--status` requires an installed, launched app. None of the other
-  modes writes to the app group, snapshot, residency record, or launchd.
+  error. Exactly one mode is required. `--status` requires an installed,
+  launched app whose resident agent is registered (see the "Start at Login"
+  precondition above). No mode writes to the app group, the snapshot, the
+  residency record, launchd, or the installed bundle; the only artifact
+  `--status` may create is the shared snapshot verifier under the package
+  scratch path.
 
 ## Git Activity Refresh
 

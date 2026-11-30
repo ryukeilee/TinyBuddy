@@ -675,6 +675,25 @@ final class ReleaseWorkflowHardeningTests: XCTestCase {
         ])
         XCTAssertEqual(foreignLabel.exitCode, 1)
         XCTAssertTrue(foreignLabel.standardError.contains("would contaminate release acceptance"))
+
+        // A ProgramArguments form must not slip a build product past the gate.
+        let foreignArguments = try verify([
+            "Label": "com.ryukeili.TinyBuddy.resident",
+            "ProgramArguments": [
+                "/Users/test/DerivedData/Build/Products/Debug/TinyBuddy.app/Contents/MacOS/TinyBuddy"
+            ]
+        ])
+        XCTAssertEqual(foreignArguments.exitCode, 1)
+        XCTAssertTrue(foreignArguments.standardError.contains("points at another executable"))
+
+        let canonicalArguments = try verify([
+            "Label": "com.ryukeili.TinyBuddy.resident",
+            "ProgramArguments": [
+                "/usr/bin/open",
+                executable.path
+            ]
+        ])
+        XCTAssertEqual(canonicalArguments.exitCode, 0, canonicalArguments.standardError)
     }
 
     func testPreflightAssertsTheResidentAgentJobProgram() throws {

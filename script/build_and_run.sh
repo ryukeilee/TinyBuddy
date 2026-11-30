@@ -2503,20 +2503,41 @@ verify_resident_agent_launch_item() {
   local launch_item="$1"
   local label
   local program
+  local arguments
+  local argument
+  local expected_executable
 
   label="$("$PLIST_BUDDY_BIN" -c 'Print :Label' "$launch_item" 2>/dev/null || true)"
   if [ "$label" != "$RESIDENT_AGENT_LABEL" ]; then
     echo "unexpected launch item references TinyBuddy and would contaminate release acceptance: $launch_item" >&2
     return 1
   fi
+  expected_executable="$(canonical_filesystem_path "$INSTALLED_APP/Contents/MacOS/$APP_NAME")"
   program="$("$PLIST_BUDDY_BIN" -c 'Print :Program' "$launch_item" 2>/dev/null || true)"
   if [ -n "$program" ] \
-    && [ "$(canonical_filesystem_path "$program")" \
-      != "$(canonical_filesystem_path "$INSTALLED_APP/Contents/MacOS/$APP_NAME")" ]
+    && [ "$(canonical_filesystem_path "$program")" != "$expected_executable" ]
   then
     echo "resident agent launch item points at another executable: $program" >&2
     return 1
   fi
+  # An agent property list may address the executable through ProgramArguments
+  # instead of Program, so every argument that names an app bundle must resolve
+  # to the canonical install; otherwise the item could start a build product.
+  arguments="$("$PLIST_BUDDY_BIN" -c 'Print :ProgramArguments' "$launch_item" 2>/dev/null || true)"
+  while IFS= read -r argument; do
+    argument="$(printf '%s' "$argument" \
+      | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$argument" in
+      *.app/*)
+        if [ "$(canonical_filesystem_path "$argument")" != "$expected_executable" ]; then
+          echo "resident agent launch item points at another executable: $argument" >&2
+          return 1
+        fi
+        ;;
+    esac
+  done <<ARGUMENTS
+$arguments
+ARGUMENTS
   echo "resident agent launch item accepted: $launch_item"
 }
 
@@ -3406,6 +3427,8 @@ case "$MODE" in
     open_app
     sleep 1
     pgrep -x "$APP_NAME" >/dev/null
+    # A DerivedData build never owns the launchd job, so this prints an explicit
+    # skip here and only asserts residency for the canonical installed bundle.
     verify_resident_agent_contract "$APP_BUNDLE"
     check_widget_runtime_source_match fail
     ;;

@@ -17,10 +17,13 @@
 #   --idle-power N    sample Darwin rusage counters for N seconds and assert the
 #                     resident app idles instead of spinning
 #
-# Nothing here writes to the app group, the snapshot, the residency record or
-# launchd. Diagnostics print only stable identifiers: the label, the bundle
-# path, and sanitized counters. Repository locations, project names and user
-# data are never read.
+# Nothing here writes to the app group, the snapshot, the residency record,
+# launchd or the installed bundle. `--status` may build the shared snapshot
+# verifier (`TinyBuddyReleaseVerifier`) into the package scratch path when
+# neither TINYBUDDY_RELEASE_VERIFIER_BINARY nor --verifier supplies one; that is
+# a build artifact, not user state. Diagnostics print only stable identifiers:
+# the label, the bundle path, and sanitized counters. Repository locations,
+# project names and user data are never read.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -88,14 +91,16 @@ STATUS_FAILURE_COUNT=0
 usage() {
   cat <<'USAGE'
 usage: script/verify_residency.sh [--status|--restart-check|--watch-rollover|--idle-power SECONDS|--dry-run|--help]
-                                  [--app PATH]
+                                  [--app PATH] [--verifier PATH]
 
 Proves the installed TinyBuddy data source is resident, read-only by default:
 
   --status          assert the embedded agent plist, the code signature, the
                     launchd job pointing at the installed executable, the
                     residency record's registration/heartbeat freshness,
-                    today's committed shared snapshot, and residency log events
+                    today's committed shared snapshot, and residency log events.
+                    It requires the resident agent to be registered, which the
+                    app only does when "Start at Login" is enabled
   --restart-check   kill -9 the launchd-supervised process and require a fresh
                     supervised instance inside the restart window. This is the
                     only mode that terminates anything and it refuses to run
@@ -106,8 +111,13 @@ Proves the installed TinyBuddy data source is resident, read-only by default:
                     resident app idles (default 3600 seconds = the documented
                     one-hour power protocol)
   --dry-run         print the effective configuration and budgets, then exit
+  --app PATH        bundle under test (default: the installed bundle)
+  --verifier PATH   shared snapshot verifier; without it (and without
+                    TINYBUDDY_RELEASE_VERIFIER_BINARY) --status builds
+                    TinyBuddyReleaseVerifier into the package scratch path
 
-Exit status: 0 all assertions passed, 1 an assertion failed, 2 usage error.
+Exactly one mode is required. Exit status: 0 all assertions passed, 1 an
+assertion failed, 2 usage error.
 
 Environment overrides:
   TINYBUDDY_INSTALL_DIR (default /Applications)
@@ -432,7 +442,9 @@ verify_residency_record() {
     return 1
   }
   [ "$registration" = "enabled" ] || {
-    echo "RESIDENCY record=failed reason=agent-registration value=${registration:-absent}" >&2
+    # Registration is gated on the persisted "Start at Login" intent, so the
+    # failure names the remedy instead of only the observed status.
+    echo "RESIDENCY record=failed reason=agent-registration value=${registration:-absent} hint=enable-start-at-login" >&2
     return 1
   }
   case "$data_source" in
@@ -443,7 +455,9 @@ verify_residency_record() {
       ;;
   esac
   if [ -n "$registered_bundle" ] && ! same_path "$registered_bundle" "$APP_BUNDLE"; then
-    echo "RESIDENCY record=failed reason=registered-bundle-mismatch recorded=$registered_bundle expected=$APP_BUNDLE" >&2
+    # Only the bundle name is reported: a recorded bundle path can point into a
+    # DerivedData directory that contains the user's home directory.
+    echo "RESIDENCY record=failed reason=registered-bundle-mismatch recorded_bundle=$(basename "$registered_bundle") expected_bundle=$(basename "$APP_BUNDLE")" >&2
     return 1
   fi
   if ! heartbeat_epoch="$(epoch_from_record_date "$heartbeat")"; then
@@ -460,7 +474,9 @@ verify_residency_record() {
     return 1
   fi
 
-  echo "RESIDENCY record=ok launch_source=${launch_source:-absent} data_source=$data_source heartbeat_age_seconds=$age launch_count=${launch_count:-0}"
+  # `registeredBundlePath` is optional in the record, so an absent value is
+  # reported instead of silently narrowing the evidence to the launchd job.
+  echo "RESIDENCY record=ok launch_source=${launch_source:-absent} data_source=$data_source heartbeat_age_seconds=$age launch_count=${launch_count:-0} registered_bundle=${registered_bundle:+$(basename "$registered_bundle")}${registered_bundle:-absent}"
 }
 
 resolve_snapshot_verifier() {
@@ -540,8 +556,11 @@ verify_log_evidence() {
     echo "RESIDENCY log=failed reason=no-residency-events window=$LOG_WINDOW" >&2
     return 1
   fi
-  if [ "$heartbeats" -eq 0 ]; then
-    echo "RESIDENCY log=failed reason=no-heartbeat-events window=$LOG_WINDOW" >&2
+  # A process restarted less than one heartbeat interval ago has logged
+  # `residency launch` but no heartbeat yet, so a launch event is accepted as
+  # the fresh-restart form of the same evidence.
+  if [ "$heartbeats" -eq 0 ] && [ "$launches" -eq 0 ]; then
+    echo "RESIDENCY log=failed reason=no-heartbeat-or-launch-events window=$LOG_WINDOW" >&2
     return 1
   fi
   echo "RESIDENCY log=ok window=$LOG_WINDOW events=$events heartbeats=$heartbeats launches=$launches"
@@ -601,6 +620,7 @@ run_restart_check() {
   local launch_source
   local launched_at
   local launched_epoch
+  local last_reason=""
 
   if ! same_path "$APP_BUNDLE" "$CANONICAL_APP"; then
     echo "RESTART_CHECK refused reason=non-canonical-bundle app=$APP_BUNDLE canonical=$CANONICAL_APP" >&2
@@ -627,31 +647,38 @@ run_restart_check() {
   echo "RESTART_CHECK killing pid=$pid label=$RESIDENT_LABEL wait_seconds=$RESTART_WAIT_SECONDS"
   "$KILL_BIN" -9 "$pid" || return 1
 
+  # The new process and the record it writes are two separate effects of the
+  # relaunch, so a visible PID alone is not evidence: keep polling until the
+  # record proves a supervised launch after the kill, or the window closes.
   while [ "$waited" -lt "$RESTART_WAIT_SECONDS" ]; do
     /bin/sleep "$RESTART_POLL_SECONDS"
     waited=$((waited + RESTART_POLL_SECONDS))
     description="$(launchd_job_print 2>/dev/null || true)"
     new_state="$(launchd_job_field "$description" state)"
     new_pid="$(launchd_job_field "$description" pid)"
-    if [ "$new_state" = "running" ] && is_positive_integer "${new_pid:-}" && [ "$new_pid" != "$pid" ]; then
-      dump="$(residency_record_dump 2>/dev/null || true)"
-      launch_source="$(record_field launchSource "$dump")"
-      launched_at="$(record_field launchedAt "$dump")"
-      launched_epoch="$(epoch_from_record_date "$launched_at" 2>/dev/null || true)"
-      if [ -z "$dump" ] || [ "$launch_source" != "agent" ]; then
-        echo "RESTART_CHECK failed reason=relaunch-not-supervised relaunch_seconds=$waited pid=$new_pid launch_source=${launch_source:-absent}" >&2
-        return 1
-      fi
-      if is_nonnegative_integer "${launched_epoch:-}" && [ "$launched_epoch" -lt "$killed_epoch" ]; then
-        echo "RESTART_CHECK failed reason=residency-record-not-updated relaunch_seconds=$waited pid=$new_pid" >&2
-        return 1
-      fi
-      echo "RESTART_CHECK pass relaunch_seconds=$waited pid=$new_pid launch_source=$launch_source label=$RESIDENT_LABEL"
-      return 0
+    if [ "$new_state" != "running" ] || ! is_positive_integer "${new_pid:-}" || [ "$new_pid" = "$pid" ]; then
+      continue
     fi
+    dump="$(residency_record_dump 2>/dev/null || true)"
+    launch_source="$(record_field launchSource "$dump")"
+    launched_at="$(record_field launchedAt "$dump")"
+    if ! launched_epoch="$(epoch_from_record_date "$launched_at" 2>/dev/null)"; then
+      last_reason="residency-record-unparsable"
+      continue
+    fi
+    if [ "$launch_source" != "agent" ]; then
+      last_reason="relaunch-not-supervised source=${launch_source:-absent}"
+      continue
+    fi
+    if [ "$launched_epoch" -lt "$killed_epoch" ]; then
+      last_reason="residency-record-not-updated"
+      continue
+    fi
+    echo "RESTART_CHECK pass relaunch_seconds=$waited pid=$new_pid launch_source=$launch_source label=$RESIDENT_LABEL"
+    return 0
   done
 
-  echo "RESTART_CHECK failed reason=no-supervised-relaunch wait_seconds=$RESTART_WAIT_SECONDS killed_pid=$pid" >&2
+  echo "RESTART_CHECK failed reason=${last_reason:-no-supervised-relaunch} wait_seconds=$RESTART_WAIT_SECONDS killed_pid=$pid" >&2
   return 1
 }
 
@@ -788,6 +815,12 @@ resolve_idle_power_pid() {
       return 0
     fi
   fi
+  if pid="$(running_pid_for_bundle)"; then
+    printf '%s\n' "$pid"
+    return 0
+  fi
+  # A DerivedData launch has no launchd job and does not match the installed
+  # executable; measuring it is still useful, so it is accepted and labelled.
   pid="$("$PGREP_BIN" -x "$APP_NAME" 2>/dev/null | head -1 || true)"
   is_positive_integer "${pid:-}" || return 1
   printf '%s\n' "$pid"
@@ -840,9 +873,19 @@ summarize_idle_power() {
           print "IDLE_POWER failed reason=non-positive-sample-window" > "/dev/stderr"
           exit 1
         }
-        cpuPercent = (lastCpu - firstCpu) / 1000000000 / wall * 100
-        interruptPerMinute = (lastInterrupt - firstInterrupt) * 60 / wall
-        idlePerMinute = (lastIdle - firstIdle) * 60 / wall
+        cpuDelta = lastCpu - firstCpu
+        interruptDelta = lastInterrupt - firstInterrupt
+        idleDelta = lastIdle - firstIdle
+        # rusage counters are per process. A regression means the measured
+        # process was replaced inside the window (a relaunch), so the numbers do
+        # not describe one process and must not pass as an idle measurement.
+        if (cpuDelta < 0 || interruptDelta < 0 || idleDelta < 0) {
+          print "IDLE_POWER failed reason=counter-regressed" > "/dev/stderr"
+          exit 1
+        }
+        cpuPercent = cpuDelta / 1000000000 / wall * 100
+        interruptPerMinute = interruptDelta * 60 / wall
+        idlePerMinute = idleDelta * 60 / wall
         printf "IDLE_POWER measured samples=%d duration_seconds=%d cpu_percent=%.2f interrupt_wakeups_per_minute=%.2f idle_wakeups_per_minute=%.2f\n", rows, wall, cpuPercent, interruptPerMinute, idlePerMinute
         reasons = ""
         if (cpuPercent > cpuCap) reasons = reasons "cpu"
@@ -863,11 +906,13 @@ run_idle_power() {
   local elapsed=0
   local interval
   local row
+  local executable
 
   pid="$(resolve_idle_power_pid)" || {
     echo "IDLE_POWER failed reason=no-running-$APP_NAME-process" >&2
     return 1
   }
+  executable="$("$PS_BIN" -p "$pid" -o comm= 2>/dev/null | tr -d ' ')"
   build_probe || return 1
   SAMPLES_FILE="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/tinybuddy-residency-idle.XXXXXX")"
   printf 'elapsed_seconds,cpu_time_ns,interrupt_wakeups,idle_wakeups\n' >"$SAMPLES_FILE"
@@ -878,15 +923,21 @@ run_idle_power() {
     [ "$interval" -ge 1 ] || interval=1
   fi
 
-  echo "IDLE_POWER sampling pid=$pid seconds=$seconds interval_seconds=$interval app=$APP_BUNDLE"
+  # The probe reports cpu,disk,interrupt,idle; the protocol deliberately keeps
+  # only cpu and wakeups, so the sample rows stay aligned with the summary.
+  echo "IDLE_POWER sampling pid=$pid seconds=$seconds interval_seconds=$interval executable=${executable:-unknown} app=$APP_BUNDLE"
   while [ "$elapsed" -lt "$seconds" ]; do
     row="$(probe_process "$pid")" || return 1
-    printf '%s,%s\n' "$elapsed" "$row" | tee -a "$SAMPLES_FILE"
+    printf '%s,%s\n' "$elapsed" \
+      "$(printf '%s' "$row" | /usr/bin/awk -F, '{ print $1 "," $3 "," $4 }')" \
+      | tee -a "$SAMPLES_FILE"
     /bin/sleep "$interval"
     elapsed=$((elapsed + interval))
   done
   row="$(probe_process "$pid")" || return 1
-  printf '%s,%s\n' "$elapsed" "$row" | tee -a "$SAMPLES_FILE"
+  printf '%s,%s\n' "$elapsed" \
+    "$(printf '%s' "$row" | /usr/bin/awk -F, '{ print $1 "," $3 "," $4 }')" \
+    | tee -a "$SAMPLES_FILE"
 
   summarize_idle_power "$SAMPLES_FILE"
 }
@@ -902,14 +953,21 @@ usage_error() {
   exit 2
 }
 
+set_mode() {
+  if [ -n "$MODE" ]; then
+    usage_error "only one mode may be given (already $MODE, then $1)"
+  fi
+  MODE="$1"
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --status) MODE="status" ;;
-    --restart-check) MODE="restart-check" ;;
-    --watch-rollover) MODE="watch-rollover" ;;
-    --dry-run) MODE="dry-run" ;;
+    --status) set_mode "status" ;;
+    --restart-check) set_mode "restart-check" ;;
+    --watch-rollover) set_mode "watch-rollover" ;;
+    --dry-run) set_mode "dry-run" ;;
     --idle-power)
-      MODE="idle-power"
+      set_mode "idle-power"
       shift
       [ "$#" -gt 0 ] || usage_error "--idle-power requires a duration in seconds"
       IDLE_POWER_ARG="$1"
@@ -918,6 +976,11 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || usage_error "--app requires a bundle path"
       APP_BUNDLE="$1"
+      ;;
+    --verifier)
+      shift
+      [ "$#" -gt 0 ] || usage_error "--verifier requires a path"
+      RELEASE_VERIFIER_BINARY="$1"
       ;;
     --help|-h)
       usage

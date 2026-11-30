@@ -8,6 +8,7 @@ SCHEME="$APP_NAME"
 BUNDLE_ID="com.ryukeili.TinyBuddy"
 WIDGET_BUNDLE_ID="com.ryukeili.TinyBuddy.TinyBuddyWidgetExtension"
 APP_GROUP="group.com.ryukeili.TinyBuddy"
+APP_GROUP_PREFERENCES_PLIST="${APP_GROUP_PREFERENCES_PLIST:-$HOME/Library/Group Containers/$APP_GROUP/Library/Preferences/$APP_GROUP.plist}"
 DEVELOPMENT_TEAM="JYL9G28DP3"
 XCODEPROJ="$ROOT/TinyBuddy.xcodeproj"
 DERIVED_DATA="${DERIVED_DATA:-$ROOT/.build/xcode}"
@@ -392,8 +393,22 @@ while [ "$resident_attempt" -lt "$resident_wait_iterations" ]; do
   resident_attempt=$((resident_attempt + 1))
   sleep 0.5
 done
-[ "$resident_verified" -eq 1 ] || fail "resident agent 未就绪: state=${resident_state:-absent} pid=${resident_pid:-absent} program=${resident_program:-absent}"
-ok "resident agent 运行中: pid=$resident_pid program=$resident_program"
+# 应用只在「启动时登录」意图开启时才注册常驻 agent，因此意图关闭是文档化的
+# 前置条件，不是安装失败：这里给出警告而不是回滚一个本来可用的安装。
+residency_intent_enabled() {
+  local value
+  [ -f "$APP_GROUP_PREFERENCES_PLIST" ] || return 1
+  value="$("$PLIST_BUDDY_BIN" -c 'Print :tinybuddy.appConfig.payload.v1:launchAtLoginEnabled' \
+    "$APP_GROUP_PREFERENCES_PLIST" 2>/dev/null || true)"
+  [ "$value" = "true" ] || [ "$value" = "1" ]
+}
+if [ "$resident_verified" -eq 1 ]; then
+  ok "resident agent 运行中: pid=$resident_pid program=$resident_program"
+elif residency_intent_enabled; then
+  fail "resident agent 未就绪: state=${resident_state:-absent} pid=${resident_pid:-absent} program=${resident_program:-absent}"
+else
+  printf '[tb] WARNING: 启动时登录未启用（launchAtLoginEnabled=0），跳过 resident agent 运行断言；在 App 内启用后再验证\n' >&2
+fi
 
 INSTALL_COMMITTED=1
 ok "$APP_NAME 运行中"

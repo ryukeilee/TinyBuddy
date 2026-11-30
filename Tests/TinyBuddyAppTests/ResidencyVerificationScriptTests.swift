@@ -18,11 +18,18 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertTrue(result.output.contains("restart_wait_seconds,60"))
     }
 
-    func testScriptRequiresExactlyOneMode() throws {
+    func testScriptRejectsMissingMode() throws {
         let result = try runScript(arguments: [])
 
         XCTAssertEqual(result.exitCode, 2)
         XCTAssertTrue(result.error.contains("one mode is required"))
+    }
+
+    func testScriptRejectsTwoModesInsteadOfSilentlyUpgradingToTheLastOne() throws {
+        let result = try runScript(arguments: ["--status", "--restart-check"])
+
+        XCTAssertEqual(result.exitCode, 2)
+        XCTAssertTrue(result.error.contains("only one mode may be given"))
     }
 
     func testIdlePowerRejectsSubSecondDuration() throws {
@@ -99,17 +106,16 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         let verifier = try makeFakeVerifier(line: "schema=3 revision=9 day=\(try today())")
 
         let result = try runScript(
-            arguments: ["--status", "--app", missingBundle.path],
+            arguments: ["--status", "--app", missingBundle.path, "--verifier", verifier.path],
             environment: [
                 "TINYBUDDY_APP_GROUP_PREFERENCES_PLIST": preferences.path,
-                "TINYBUDDY_RELEASE_VERIFIER_BINARY": verifier.path,
                 "TINYBUDDY_RESIDENCY_SKIP_LOG": "1"
             ]
         )
 
         XCTAssertEqual(result.exitCode, 1)
         XCTAssertTrue(result.error.contains("RESIDENCY plist=failed reason=missing"))
-        XCTAssertTrue(result.error.contains("RESIDENCY status=failed"))
+        XCTAssertTrue(result.error.contains("RESIDENCY status=failed checks="))
     }
 
     // MARK: - Shared snapshot contract
@@ -293,6 +299,18 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertTrue(result.standardError.contains("reason=no-residency-events"))
     }
 
+    func testLogEvidenceAcceptsAFreshRelaunchWithoutAHeartbeatYet() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let log = try makeFakeLog(lines: [
+            "2026-08-01 10:00:00.000 N  TinyBuddy: residency launch source=agent attempts=1 role=primary agent=enabled"
+        ])
+        let result = try runChecks("verify_log_evidence", appBundle: bundle, log: log)
+
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        XCTAssertTrue(result.standardOutput.contains("launches=1"))
+        XCTAssertTrue(result.standardOutput.contains("heartbeats=0"))
+    }
+
     func testLogEvidenceDegradesToAWarningWhenLogShowIsDenied() throws {
         let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
         let log = try makeFakeLog(lines: [], exitCode: 1)
@@ -325,6 +343,59 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: killRecord.path))
     }
 
+    // MARK: - Rollover watch
+
+    func testRolloverWatchAcceptsADayAdvanceWithoutRevisionRegression() throws {
+        let today = try today()
+        let result = try runRollover(
+            beforeDay: "2026-01-02",
+            beforeRevision: "7",
+            afterDay: today,
+            afterRevision: "9"
+        )
+
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        XCTAssertTrue(result.standardOutput.contains("ROLLOVER pass"))
+        XCTAssertTrue(result.standardOutput.contains("after_day=\(today)"))
+    }
+
+    func testRolloverWatchRejectsARevisionRegression() throws {
+        let result = try runRollover(
+            beforeDay: "2026-01-02",
+            beforeRevision: "9",
+            afterDay: try today(),
+            afterRevision: "3"
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=revision-regressed"))
+    }
+
+    func testRolloverWatchRejectsACommittedDayThatIsNotTheLocalDay() throws {
+        let result = try runRollover(
+            beforeDay: "2026-01-02",
+            beforeRevision: "7",
+            afterDay: "2026-01-03",
+            afterRevision: "9"
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=committed-day-is-not-the-local-day"))
+    }
+
+    func testRolloverWatchFailsWhenTheRecordIsMissing() throws {
+        let result = try runRollover(
+            beforeDay: "",
+            beforeRevision: "",
+            afterDay: "",
+            afterRevision: "",
+            recordMissing: true
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=residency-record-missing"))
+    }
+
     // MARK: - Idle power protocol
 
     func testIdlePowerSummaryAcceptsAnIdleResidentApp() throws {
@@ -338,6 +409,57 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertEqual(result.exitCode, 0, result.standardError)
         XCTAssertTrue(result.standardError.contains("IDLE_POWER pass"))
         XCTAssertTrue(result.standardError.contains("cpu_percent=0.67"))
+    }
+
+    func testIdlePowerSamplingLoopWritesRowsTheSummaryAccepts() throws {
+        let script = try scriptSource()
+        let functions = try [
+            "is_positive_integer",
+            "is_nonnegative_integer",
+            "is_nonnegative_number",
+            "probe_process",
+            "build_probe",
+            "resolve_idle_power_pid",
+            "summarize_idle_power",
+            "run_idle_power"
+        ]
+            .map { try XCTUnwrap(shellFunction(named: $0, in: script)) }
+            .joined(separator: "\n")
+        let result = try runBash("""
+        set -uo pipefail
+        PS_BIN=/bin/ps
+        APP_BUNDLE=/Applications/TinyBuddy.app
+        PROBE_BINARY=/bin/true
+        SAMPLES_FILE=""
+        IDLE_POWER_CPU_PERCENT=3
+        IDLE_POWER_INTERRUPT_WAKEUPS_PER_MINUTE=240
+        IDLE_POWER_IDLE_WAKEUPS_PER_MINUTE=240
+        IDLE_POWER_SAMPLE_INTERVAL_SECONDS=60
+        \(functions)
+        # The real probe reports cpu,disk,interrupt,idle; the loop must publish
+        # only the three counters the summary models.
+        build_probe() { return 0; }
+        resolve_idle_power_pid() { echo 4242; }
+        probe_process() { printf '1000,999999,10,5\\n'; }
+        run_idle_power 2
+        """)
+
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        XCTAssertTrue(result.standardOutput.contains("0,1000,10,5"), result.standardOutput)
+        XCTAssertFalse(result.standardOutput.contains("999999"), result.standardOutput)
+        XCTAssertTrue(result.standardOutput.contains("IDLE_POWER pass"))
+        XCTAssertTrue(result.standardOutput.contains("IDLE_POWER measured"))
+    }
+
+    func testIdlePowerSummaryRejectsARelaunchInsideTheWindow() throws {
+        let result = try summarize([
+            idleHeader,
+            "0,90000000000,9000,9000",
+            "60,1000000000,10,5"
+        ])
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=counter-regressed"))
     }
 
     func testIdlePowerSummaryRejectsASpinningProcess() throws {
@@ -486,6 +608,57 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         APP_GROUP_PREFERENCES_PLIST=\(shellQuote(preferencesPath))
         \(checks)
         \(body)
+        """)
+    }
+
+    /// Drives the read-only rollover watch with an injected record source and a
+    /// two-second deadline, so the midnight gate is exercised without waiting
+    /// for a real local midnight.
+    private func runRollover(
+        beforeDay: String,
+        beforeRevision: String,
+        afterDay: String,
+        afterRevision: String,
+        recordMissing: Bool = false
+    ) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
+        let script = try scriptSource()
+        let functions = try ["is_nonnegative_integer", "record_field", "run_watch_rollover"]
+            .map { try XCTUnwrap(shellFunction(named: $0, in: script)) }
+            .joined(separator: "\n")
+        // Command substitution runs in a subshell, so the "already sampled once"
+        // marker has to live in a file rather than a shell variable.
+        let counter = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TinyBuddyRolloverCounter.\(UUID().uuidString)")
+        let recordSource: String
+        if recordMissing {
+            recordSource = "residency_record_dump() { return 1; }"
+        } else {
+            recordSource = """
+            residency_record_dump() {
+              if [ ! -f \(shellQuote(counter.path)) ]; then
+                printf '1' > \(shellQuote(counter.path))
+                printf '    lastCommittedDayIdentifier = %s;\\n    lastCommittedRevision = %s;\\n' \
+                  \(shellQuote(beforeDay)) \(shellQuote(beforeRevision))
+              else
+                printf '    lastCommittedDayIdentifier = %s;\\n    lastCommittedRevision = %s;\\n' \
+                  \(shellQuote(afterDay)) \(shellQuote(afterRevision))
+              fi
+            }
+            """
+        }
+        defer { try? FileManager.default.removeItem(at: counter) }
+        return try runBash("""
+        set -uo pipefail
+        DATE_BIN=/bin/date
+        RESIDENCY_RECORD_KEY=tinybuddy.residency.v1
+        APP_GROUP_PREFERENCES_PLIST=/nonexistent/tinybuddy-group.plist
+        ROLLOVER_SAMPLE_INTERVAL_SECONDS=1
+        ROLLOVER_GRACE_SECONDS=2
+        ROLLOVER_MAX_SECONDS=10
+        \(recordSource)
+        next_local_midnight_epoch() { echo $(( $(/bin/date '+%s') + 2 )); }
+        \(functions)
+        run_watch_rollover
         """)
     }
 
