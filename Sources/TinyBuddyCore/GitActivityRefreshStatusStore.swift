@@ -5,6 +5,13 @@ public enum GitActivityRefreshOutcome: String, Equatable, Sendable {
     case partial
     case skipped
     case failed
+
+    /// Whether this outcome may be treated as a refresh that produced trusted
+    /// activity. `failed`, `skipped`, and unknown outcomes must never advance a
+    /// "last successful refresh" watermark or overwrite committed data.
+    public var countsAsSuccessfulRefresh: Bool {
+        self == .succeeded || self == .partial
+    }
 }
 
 public enum GitActivityRefreshDiagnosticSource: String, Equatable, Sendable {

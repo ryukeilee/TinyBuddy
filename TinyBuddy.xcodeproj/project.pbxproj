@@ -37,6 +37,7 @@
 		45237E70AE5782862481891A /* FocusSessionEditing.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7D211C41ED575053A273AC8 /* FocusSessionEditing.swift */; };
 		4AAB11612C9CB99CDFE69BA9 /* FocusSessionUpgradeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3C0301B01C4D760AF84422A /* FocusSessionUpgradeCoordinator.swift */; };
 		4CB52A57DAE3D74EA909A763 /* ProjectManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8284BA7929C187A1757687AE /* ProjectManagementView.swift */; };
+		4D8BD1BD76A5C4418F7AA7A2 /* TinyBuddyResidentDataFreshnessPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21E5DDF5D32FA3B358BDFCAA /* TinyBuddyResidentDataFreshnessPolicy.swift */; };
 		4EDB6C49FC97F8570B2EC349 /* ManualFocusProjectPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F4248886D541B357884E7A0 /* ManualFocusProjectPicker.swift */; };
 		4F4EC20336431FED37375AAC /* PetStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 673CA65B4E84452DA7E7E398 /* PetStatus.swift */; };
 		563BCD4006A86DB4ADB44946 /* ManualFocusMenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93B9FE3EC7DDCBC54CA72CEF /* ManualFocusMenuBarController.swift */; };
@@ -166,6 +167,7 @@
 		1ED892A30DA553AB4D2F2EC3 /* TimeEnvironmentChangeMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimeEnvironmentChangeMonitor.swift; sourceTree = "<group>"; };
 		1F936F8A185DD9E5C3A9998C /* TinyBuddyTimeContinuityRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyBuddyTimeContinuityRecord.swift; sourceTree = "<group>"; };
 		21D1B761AA734FA499DB7428 /* TinyBuddySharedData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyBuddySharedData.swift; sourceTree = "<group>"; };
+		21E5DDF5D32FA3B358BDFCAA /* TinyBuddyResidentDataFreshnessPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyBuddyResidentDataFreshnessPolicy.swift; sourceTree = "<group>"; };
 		2412EBC6A6349E387E11039C /* TinyBuddyWidgetReloadCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyBuddyWidgetReloadCoordinator.swift; sourceTree = "<group>"; };
 		25F1C35932B251EA66E93277 /* TinyBuddyStorageCleanupService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyBuddyStorageCleanupService.swift; sourceTree = "<group>"; };
 		2697A2C9FEB769C60B83FD66 /* TinyBuddyCorruptedRecordQuarantine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyBuddyCorruptedRecordQuarantine.swift; sourceTree = "<group>"; };
@@ -431,6 +433,7 @@
 				6CEC43F9881806974CF24117 /* TinyBuddyReleaseSnapshotVerifier.swift */,
 				BBFD10E7F68E876C24B52198 /* TinyBuddyResidencyRecord.swift */,
 				881B041AAF2C9B920966EF1A /* TinyBuddyResidentAgentPolicy.swift */,
+				21E5DDF5D32FA3B358BDFCAA /* TinyBuddyResidentDataFreshnessPolicy.swift */,
 				21D1B761AA734FA499DB7428 /* TinyBuddySharedData.swift */,
 				580BF2840D1985E0FFF8198E /* TinyBuddySharedSnapshotObservation.swift */,
 				25F1C35932B251EA66E93277 /* TinyBuddyStorageCleanupService.swift */,
@@ -735,6 +738,7 @@
 				1060574F0B79D8E25972A3CB /* TinyBuddyReleaseSnapshotVerifier.swift in Sources */,
 				ACCDE0DEC8476DEBE00A7D97 /* TinyBuddyResidencyRecord.swift in Sources */,
 				F413469C8932723DDE6E03AA /* TinyBuddyResidentAgentPolicy.swift in Sources */,
+				4D8BD1BD76A5C4418F7AA7A2 /* TinyBuddyResidentDataFreshnessPolicy.swift in Sources */,
 				6A2048F95FCCF8BC71FFA2C4 /* TinyBuddySharedData.swift in Sources */,
 				2843A6CB9249E5D895D87DAF /* TinyBuddySharedSnapshotObservation.swift in Sources */,
 				666183BDF5F6890C30D85C22 /* TinyBuddyStorageCleanupService.swift in Sources */,
