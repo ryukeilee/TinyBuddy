@@ -494,10 +494,16 @@ struct TinyBuddyWidgetView: View {
             // A `.stale` panel renders the retained snapshot's completion
             // count, so it keeps that same snapshot's retained day focus total
             // rather than pairing a real number with `未知`. The retained total
-            // is a stored quantity, not a claim about now, which is why the
-            // live-focus summaries stay hidden for this state while the number
-            // does not.
-            return entry.focusHistoryPublication?.currentDayDuration(at: entry.date)
+            // is the publication's *stored* value, not its live projection:
+            // `currentDayDuration(at:)` adds `now - capturedAt` while the
+            // retained publication's anchor was still running, and a retained
+            // snapshot's anchor can stay running when the App was killed
+            // mid-session. Projecting it would let the wall clock advance — and
+            // never bound — a number that belongs to a frozen moment. The
+            // live-focus summaries stay hidden for this state for the same
+            // reason: the stored total may be reported, a claim about the
+            // current session or week may not.
+            return entry.focusHistoryPublication?.snapshot.recentDays.last?.focusDuration
         }
         return visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)
     }

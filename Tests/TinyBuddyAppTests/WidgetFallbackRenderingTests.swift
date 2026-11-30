@@ -64,7 +64,8 @@ final class WidgetFallbackRenderingTests: XCTestCase {
 
     private func block(
         in source: String,
-        startingAt marker: String
+        startingAt marker: String,
+        endingAt terminator: String = "\n    }"
     ) throws -> String {
         let start = try XCTUnwrap(
             source.range(of: marker),
@@ -72,7 +73,7 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         )
         let rest = source[start.upperBound...]
         let end = try XCTUnwrap(
-            rest.range(of: "\n    }"),
+            rest.range(of: terminator),
             "unterminated \"\(marker)\" in the Widget source"
         )
         return String(rest[..<end.lowerBound])
@@ -80,6 +81,18 @@ final class WidgetFallbackRenderingTests: XCTestCase {
 
     private func occurrences(of needle: String, in source: String) -> Int {
         source.components(separatedBy: needle).count - 1
+    }
+
+    /// Line comments removed, so a source assertion constrains executable code
+    /// instead of the prose that explains it.
+    private func strippingLineComments(_ source: String) -> String {
+        source
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line in
+                guard let marker = line.range(of: "//") else { return String(line) }
+                return String(line[..<marker.lowerBound])
+            }
+            .joined(separator: "\n")
     }
 
     private func makeSnapshot(dayIdentifier: String, focusCount: Int = 5, completionCount: Int = 3) -> TinyBuddySnapshot {
@@ -130,6 +143,55 @@ final class WidgetFallbackRenderingTests: XCTestCase {
             currentGoalStreakDays: nil
         )
         return FocusHistoryPublication(revision: 1, snapshot: snapshot)
+    }
+
+    /// A retained publication whose persisted state still had a running
+    /// session — the shape a resident data source leaves behind when the App is
+    /// killed mid-session. Its stored day total is frozen; its live projection
+    /// keeps growing with the wall clock.
+    private func makeRunningAnchorPublication(
+        dayIdentifier: String,
+        storedFocusDuration: TimeInterval,
+        accumulatedDuration: TimeInterval,
+        capturedAt: Date
+    ) -> FocusHistoryPublication {
+        let day = FocusHistoryDay(
+            dayIdentifier: dayIdentifier,
+            state: .sessions,
+            focusDuration: storedFocusDuration,
+            completedSessionCount: 0,
+            goalMinutes: nil,
+            goalCompletionRate: nil,
+            isGoalMet: nil
+        )
+        let snapshot = FocusHistorySnapshot(
+            state: .available,
+            sourceHealth: .available,
+            recentDays: [day],
+            currentWeek: FocusHistoryWeek(
+                startDayIdentifier: "2026-07-20",
+                endDayIdentifier: dayIdentifier,
+                state: .available,
+                focusDuration: storedFocusDuration,
+                completedSessionCount: 0,
+                goalCompletionRate: nil,
+                goalMetDayCount: nil,
+                configuredGoalDayCount: nil,
+                projectDistribution: nil
+            ),
+            currentGoalStreakDays: nil
+        )
+        return FocusHistoryPublication(
+            revision: 1,
+            snapshot: snapshot,
+            isFocusSessionActive: true,
+            liveDurationAnchor: FocusHistoryLiveDurationAnchor(
+                dayIdentifier: dayIdentifier,
+                accumulatedDuration: accumulatedDuration,
+                capturedAt: capturedAt,
+                isRunning: true
+            )
+        )
     }
 
     private func verifyPresentation(
@@ -536,20 +598,91 @@ final class WidgetFallbackRenderingTests: XCTestCase {
     }
 
     /// A `.stale` panel keeps the retained day focus total, but never claims a
-    /// live or current-week focus state for it.
-    func testWidgetStaleFocusMetricComesFromTheRetainedPublicationOnly() throws {
+    /// live or current-week focus state for it, and never lets the clock move a
+    /// number that belongs to a frozen snapshot.
+    ///
+    /// The Widget view is not part of the SwiftPM package, so the view logic is
+    /// pinned at the source level here; the numeric proof that a stored total
+    /// cannot advance with the evaluation instant lives in
+    /// `testStaleFocusMetricCannotAdvanceWithAClock`.
+    func testWidgetStaleFocusMetricComesFromTheStoredRetainedTotalOnly() throws {
         let source = try widgetSource()
 
         let metric = try block(in: source, startingAt: "private var focusMetricDuration: TimeInterval? {")
-        XCTAssertTrue(metric.contains("if presentation.state == .stale {"))
-        XCTAssertTrue(metric.contains("entry.focusHistoryPublication?.currentDayDuration(at: entry.date)"))
-        XCTAssertTrue(metric.contains("visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)"))
+        let metricCode = strippingLineComments(metric)
+        XCTAssertTrue(metricCode.contains("if presentation.state == .stale {"))
 
-        // The live-focus summaries stay gated by the activity state.
+        // The `.stale` branch reads the publication's stored day total. It must
+        // not reach for the clock-driven projection, which would add
+        // `now - capturedAt` for a retained anchor that is still marked running.
+        let staleBranch = try block(
+            in: source,
+            startingAt: "if presentation.state == .stale {",
+            endingAt: "\n        }"
+        )
+        let staleBranchCode = strippingLineComments(staleBranch)
+        XCTAssertTrue(
+            staleBranchCode.contains(
+                "return entry.focusHistoryPublication?.snapshot.recentDays.last?.focusDuration"
+            )
+        )
+        XCTAssertFalse(staleBranchCode.contains("currentDayDuration"))
+        XCTAssertFalse(staleBranchCode.contains("entry.date"))
+
+        // The non-stale path keeps the live projection, and it is the only
+        // place that uses it.
+        XCTAssertTrue(
+            metricCode.contains("return visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)")
+        )
+        XCTAssertEqual(occurrences(of: "currentDayDuration", in: metricCode), 1)
+
+        // The live-focus summaries stay gated by the activity state, so `.stale`
+        // can report the retained total without claiming a session or week.
         let visible = try block(
             in: source,
             startingAt: "private var visibleFocusHistoryPublication: FocusHistoryPublication? {"
         )
         XCTAssertTrue(visible.contains("guard presentation.state.isActivityState else { return nil }"))
+    }
+
+    /// The retained focus total is the stored value, so a retained publication
+    /// whose anchor is still marked running cannot grow with the wall clock.
+    func testStaleFocusMetricCannotAdvanceWithAClock() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let retainedDay = staleDayIdentifier
+        let capturedAt = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 7, day: 23, hour: 9, minute: 0))
+        )
+        let storedFocusDuration: TimeInterval = 3_600
+        let publication = makeRunningAnchorPublication(
+            dayIdentifier: retainedDay,
+            storedFocusDuration: storedFocusDuration,
+            accumulatedDuration: 600,
+            capturedAt: capturedAt
+        )
+
+        // The stale panel's number is what the Widget reads for `.stale`.
+        let retainedTotal = try XCTUnwrap(publication.snapshot.recentDays.last?.focusDuration)
+        XCTAssertEqual(retainedTotal, storedFocusDuration)
+
+        // Two evaluation instants an hour apart: the stored total is identical
+        // and so is the text the Widget renders from it.
+        let firstInstant = try XCTUnwrap(calendar.date(byAdding: .minute, value: 30, to: capturedAt))
+        let laterInstant = try XCTUnwrap(calendar.date(byAdding: .hour, value: 1, to: firstInstant))
+        XCTAssertEqual(publication.snapshot.recentDays.last?.focusDuration, retainedTotal)
+        XCTAssertEqual(
+            FocusHistoryDurationFormatter.text(for: publication.snapshot.recentDays.last?.focusDuration),
+            FocusHistoryDurationFormatter.text(for: retainedTotal)
+        )
+        XCTAssertEqual(FocusHistoryDurationFormatter.text(for: retainedTotal), "1 小时 0 分")
+
+        // The clock-driven projection this panel deliberately avoids does grow
+        // with the evaluation instant, which is exactly why it is not used.
+        let firstProjection = try XCTUnwrap(publication.currentDayDuration(at: firstInstant))
+        let laterProjection = try XCTUnwrap(publication.currentDayDuration(at: laterInstant))
+        XCTAssertGreaterThan(firstProjection, retainedTotal)
+        XCTAssertGreaterThan(laterProjection, firstProjection)
     }
 }
