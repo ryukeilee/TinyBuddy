@@ -79,8 +79,13 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         return String(rest[..<end.lowerBound])
     }
 
-    private func occurrences(of needle: String, in source: String) -> Int {
-        source.components(separatedBy: needle).count - 1
+    /// The trimmed source lines that mention `needle`, so a source assertion can
+    /// pin every call site instead of an incidental occurrence count.
+    private func lines(containing needle: String, in source: String) -> [String] {
+        source
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.contains(needle) }
     }
 
     /// Line comments removed, so a source assertion constrains executable code
@@ -288,9 +293,10 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         )
         verifyPresentation(presentation)
         XCTAssertNotNil(presentation.dataDateText)
-        // A stale panel keeps the retained numbers, so it must carry the moment
-        // those numbers belong to instead of rendering an empty panel.
-        XCTAssertTrue(presentation.showsActivityMetrics)
+        // Retained numbers are reported through their own flag: the activity
+        // flag keeps meaning "today's numbers" and stays false for `.stale`.
+        XCTAssertFalse(presentation.showsActivityMetrics)
+        XCTAssertTrue(presentation.showsRetainedActivityMetrics)
         XCTAssertEqual(presentation.staleCutoffText, "截至 07-24")
     }
 
@@ -321,26 +327,65 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         )
 
         XCTAssertEqual(presentation.state, .stale)
-        XCTAssertTrue(presentation.showsActivityMetrics)
+        XCTAssertFalse(
+            presentation.showsActivityMetrics,
+            "retained numbers must never be reported as today's activity metrics"
+        )
+        XCTAssertTrue(presentation.showsRetainedActivityMetrics)
         XCTAssertEqual(presentation.focusCount, 6)
         XCTAssertEqual(presentation.completionCount, 9)
         XCTAssertEqual(presentation.focusCountText, "6")
         XCTAssertEqual(presentation.completionCountText, "9")
         XCTAssertEqual(presentation.staleCutoffText, "截至 07-23")
 
+        // The badge is rendered exactly where the retained numbers are: on the
+        // snapshot-backed Widget at the standard text scale, and never on the
+        // HUD or at the accessibility scale where the panels are hidden.
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            for textScale in TinyBuddyDisplayTextScale.allCases {
+                let layout = TinyBuddyDisplayLayout(
+                    presentation: presentation,
+                    environment: TinyBuddyDisplayEnvironment(size: size, textScale: textScale)
+                )
+                let context = "\(size.rawValue)/\(textScale.rawValue)"
+                XCTAssertEqual(
+                    layout.showsRetainedDataBadge,
+                    layout.showsMetrics,
+                    "\(context): the cutoff badge must follow the retained numbers"
+                )
+                XCTAssertEqual(
+                    layout.showsMetrics,
+                    size != .standard && textScale == .standard,
+                    "\(context): only the standard-scale Widget renders retained numbers"
+                )
+            }
+        }
+    }
+
+    /// Without a readable day there is no honest cutoff, so the retained numbers
+    /// stay hidden rather than rendering unlabelled data.
+    func testStalePresentationWithoutACutoffHidesRetainedNumbers() {
+        let presentation = TinyBuddyDisplayPresentation(
+            snapshot: makeSnapshot(dayIdentifier: "unknown-day"),
+            activitySnapshot: makeActivity(focusBlocks: 6, commits: 9, project: "StaleProject"),
+            refreshStatus: nil,
+            dataAvailability: .stale,
+            onboardingCompleted: true,
+            locale: Locale(identifier: "zh_CN"),
+            timeZone: TimeZone(identifier: "Asia/Shanghai")!
+        )
+
+        XCTAssertEqual(presentation.state, .stale)
+        XCTAssertNil(presentation.staleCutoffText)
+        XCTAssertFalse(presentation.showsRetainedActivityMetrics)
+        XCTAssertFalse(presentation.showsActivityMetrics)
         for size in TinyBuddyDisplayLayoutSize.allCases {
             let layout = TinyBuddyDisplayLayout(
                 presentation: presentation,
                 environment: TinyBuddyDisplayEnvironment(size: size)
             )
-            XCTAssertTrue(layout.showsRetainedDataBadge, size.rawValue)
-        }
-        for size in [TinyBuddyDisplayLayoutSize.compact, .expanded] {
-            let layout = TinyBuddyDisplayLayout(
-                presentation: presentation,
-                environment: TinyBuddyDisplayEnvironment(size: size)
-            )
-            XCTAssertTrue(layout.showsMetrics, "\(size.rawValue) must keep the retained numbers")
+            XCTAssertFalse(layout.showsMetrics, size.rawValue)
+            XCTAssertFalse(layout.showsRetainedDataBadge, size.rawValue)
         }
     }
 
@@ -390,6 +435,7 @@ final class WidgetFallbackRenderingTests: XCTestCase {
             retainedDataWrittenAt: Date()
         )
         XCTAssertEqual(clockWritten.state, .stale)
+        XCTAssertTrue(clockWritten.showsRetainedActivityMetrics)
         XCTAssertEqual(clockWritten.staleCutoffText, "截至 07-23")
     }
 
@@ -423,6 +469,7 @@ final class WidgetFallbackRenderingTests: XCTestCase {
 
         XCTAssertEqual(presentation.title, "正在获取今日数据")
         XCTAssertFalse(presentation.showsActivityMetrics)
+        XCTAssertFalse(presentation.showsRetainedActivityMetrics)
         XCTAssertNil(presentation.staleCutoffText)
         for size in TinyBuddyDisplayLayoutSize.allCases {
             for textScale in TinyBuddyDisplayTextScale.allCases {
@@ -551,37 +598,27 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         // The badge text may only come from the shared presentation, which
         // derives it from the retained snapshot's own day and write instant.
         // A Widget-formatted timestamp would misdate retained data.
+        let badge = try block(in: source, startingAt: "private var retainedDataBadge: some View {")
         XCTAssertTrue(
-            source.contains(
+            badge.contains(
                 "if layout.showsRetainedDataBadge, let staleCutoffText = presentation.staleCutoffText {"
             ),
-            "the badge must be gated by the shared layout policy"
+            "the badge must be gated by the shared layout policy and read the shared cutoff"
         )
-        XCTAssertTrue(source.contains("Text(staleCutoffText)"))
-        XCTAssertEqual(
-            occurrences(of: "presentation.staleCutoffText", in: source),
-            3,
-            "the badge and both accessibility descriptions must read the shared cutoff"
-        )
+        XCTAssertTrue(badge.contains("Text(staleCutoffText)"))
+        XCTAssertFalse(badge.contains("entry.date"), "the badge must not be dated by the entry")
+        XCTAssertFalse(badge.contains("Date()"), "the badge must not be dated by the clock")
         XCTAssertFalse(
             source.contains("DateFormatter"),
             "the Widget must not format its own cutoff timestamp"
         )
 
-        let badge = try block(in: source, startingAt: "private var retainedDataBadge: some View {")
-        XCTAssertFalse(badge.contains("entry.date"))
-        XCTAssertFalse(badge.contains("Date()"))
-
-        // Every family and rendering-mode body renders the badge with the
-        // retained numbers it scopes.
-        XCTAssertEqual(
-            occurrences(of: "retainedDataBadge", in: source),
-            5,
-            "one declaration plus the four view bodies"
-        )
+        // Every family and rendering-mode body renders the badge, and keeps it
+        // beside the metrics the shared layout already gates.
         for body in ["simplifiedSmallBody", "simplifiedMediumBody", "smallBody", "mediumBody"] {
             let bodySource = try block(in: source, startingAt: "private var \(body): some View {")
             XCTAssertTrue(bodySource.contains("retainedDataBadge"), body)
+            XCTAssertTrue(bodySource.contains("layout.showsMetrics"), "\(body): metrics stay layout-gated")
         }
 
         // VoiceOver must hear the cutoff together with the numbers it scopes.
@@ -589,10 +626,16 @@ final class WidgetFallbackRenderingTests: XCTestCase {
             in: source,
             startingAt: "private var widgetAccessibilityLabel: String {"
         )
+        XCTAssertTrue(
+            accessibilityLabel.contains("if let staleCutoffText = presentation.staleCutoffText {")
+        )
         XCTAssertTrue(accessibilityLabel.contains("parts.append(staleCutoffText)"))
         let bottomPanelLabel = try block(
             in: source,
             startingAt: "private var mediumBodyBottomPanelLabel: String {"
+        )
+        XCTAssertTrue(
+            bottomPanelLabel.contains("if let staleCutoffText = presentation.staleCutoffText {")
         )
         XCTAssertTrue(bottomPanelLabel.contains("parts.append(staleCutoffText)"))
     }
@@ -629,12 +672,22 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         XCTAssertFalse(staleBranchCode.contains("currentDayDuration"))
         XCTAssertFalse(staleBranchCode.contains("entry.date"))
 
-        // The non-stale path keeps the live projection, and it is the only
-        // place that uses it.
-        XCTAssertTrue(
-            metricCode.contains("return visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)")
+        // The non-stale path keeps the live projection, and every use of the
+        // clock-driven projection is that same non-stale line.
+        let nonStaleReturn = "return visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)"
+        XCTAssertTrue(metricCode.contains(nonStaleReturn))
+        let projectionSites = lines(containing: "currentDayDuration", in: metricCode)
+        XCTAssertFalse(
+            projectionSites.isEmpty,
+            "the non-stale path must keep the live projection"
         )
-        XCTAssertEqual(occurrences(of: "currentDayDuration", in: metricCode), 1)
+        for site in projectionSites {
+            XCTAssertEqual(
+                site,
+                nonStaleReturn,
+                "only the non-stale path may project with the clock"
+            )
+        }
 
         // The live-focus summaries stay gated by the activity state, so `.stale`
         // can report the retained total without claiming a session or week.
