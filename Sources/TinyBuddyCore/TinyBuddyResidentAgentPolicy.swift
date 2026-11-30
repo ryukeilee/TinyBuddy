@@ -16,15 +16,11 @@ public enum TinyBuddyResidentAgentPolicy {
     /// Must match the plist's `Label` and its file name (minus `.plist`).
     public static let label = "com.ryukeili.TinyBuddy.resident"
     public static let plistName = "com.ryukeili.TinyBuddy.resident.plist"
-    public static let bundleIdentifier = "com.ryukeili.TinyBuddy"
 
     /// Directory a bundle must live in for its agent registration to be
     /// durable. A build product in DerivedData must never be registered: the
     /// job would point at a temporary path that disappears on the next build.
     public static let defaultInstallDirectory = "/Applications"
-
-    /// Mirrors `ThrottleInterval` in the plist.
-    public static let restartThrottleInterval: TimeInterval = 10
 
     /// Restart-loop circuit breaker: this many launches inside the window
     /// means the app is crash-looping rather than being restarted usefully.
@@ -32,25 +28,6 @@ public enum TinyBuddyResidentAgentPolicy {
     public static let restartGuardLaunchLimit = 3
 
     // MARK: - Registration scope
-
-    /// Whether the bundle at `bundlePath` may own a launchd registration.
-    public enum RegistrationDecision: Equatable {
-        /// Register (or repair) the agent: the bundle sits in the install
-        /// directory where the job's path stays valid.
-        case register
-        /// Remove any registration: the bundle runs from a build directory,
-        /// so a registered job would point at a temporary executable.
-        case unregister
-    }
-
-    public static func registrationDecision(
-        bundlePath: String,
-        installDirectory: String = defaultInstallDirectory
-    ) -> RegistrationDecision {
-        isInstalledBundlePath(bundlePath, installDirectory: installDirectory)
-            ? .register
-            : .unregister
-    }
 
     /// True when `bundlePath` is a `.app` bundle directly inside
     /// `installDirectory`. Symlinked or non-standardized input is compared
@@ -153,8 +130,8 @@ public enum TinyBuddyResidentAgentPolicy {
 
     /// How the current process is ending.
     public enum TerminationCause: Equatable {
-        /// Menu Quit, `NSApp.terminate`, the SIGTERM-to-graceful bridge used by
-        /// installers and reset, and the restart-guard halt. Exits 0, so
+        /// Menu Quit, `NSApp.terminate` and the SIGTERM-to-graceful bridge used
+        /// by installers and reset. Exits 0, so
         /// `KeepAlive = { SuccessfulExit = false }` never revives it: "Quit"
         /// means quit, and the next login starts the app again.
         case graceful
@@ -163,6 +140,13 @@ public enum TinyBuddyResidentAgentPolicy {
         /// is started explicitly before this process finishes. Distinguished
         /// from `.graceful` only so the record does not claim a user quit.
         case handover
+        /// The restart guard stopped the loop on purpose. Also exits 0, but it
+        /// must keep the `blocked` data-source state on disk: this is the one
+        /// termination that is neither a user quit nor a healthy handover.
+        case crashLoopHalted
+        /// A fatal signal or watchdog kill. The process cannot record these
+        /// itself — they exist so the plist's `SuccessfulExit = false`
+        /// contract has an explicit, assertable mapping.
         case uncaughtSignal
         case watchdog
     }
@@ -182,7 +166,7 @@ public enum TinyBuddyResidentAgentPolicy {
         for cause: TerminationCause
     ) -> RelaunchExpectation {
         switch cause {
-        case .graceful, .handover:
+        case .graceful, .handover, .crashLoopHalted:
             return .noRelaunch
         case .uncaughtSignal, .watchdog:
             return .relaunchAfterThrottle
@@ -193,7 +177,7 @@ public enum TinyBuddyResidentAgentPolicy {
     /// launchd revive the job's own child, so every intentional end exits 0.
     public static func exitStatus(for cause: TerminationCause) -> Int32 {
         switch cause {
-        case .graceful, .handover:
+        case .graceful, .handover, .crashLoopHalted:
             return 0
         case .uncaughtSignal, .watchdog:
             return 1
@@ -209,7 +193,9 @@ public enum TinyBuddyResidentAgentPolicy {
         switch cause {
         case .graceful:
             return .stoppedByUser
-        case .handover, .uncaughtSignal, .watchdog:
+        case .handover, .crashLoopHalted, .uncaughtSignal, .watchdog:
+            // `.crashLoopHalted` must leave the `blocked` state written by the
+            // guard in place; it is the only evidence explaining the halt.
             return nil
         }
     }
@@ -220,7 +206,9 @@ public enum TinyBuddyResidentAgentPolicy {
     /// loop.
     public static func clearsRestartWindow(for cause: TerminationCause) -> Bool {
         switch cause {
-        case .graceful, .handover:
+        case .graceful, .handover, .crashLoopHalted:
+            // A halt must let the next manual launch try again, so the window
+            // is cleared even though the `blocked` state is preserved.
             return true
         case .uncaughtSignal, .watchdog:
             return false

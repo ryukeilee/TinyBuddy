@@ -137,66 +137,6 @@ final class TinyBuddyLoginItemManagerTests: XCTestCase {
         XCTAssertEqual(manager.cachedStatus, .enabled)
     }
 
-    // MARK: - Bounded recovery
-
-    @MainActor
-    func testRecoveryRepairsNotFoundWhenIntentEnabled() throws {
-        let (manager, state) = makeManager(status: .notFound)
-        try manager.recoverIfNeeded(intentEnabled: true)
-        XCTAssertEqual(state.unregisterCallCount, 1)
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(manager.cachedStatus, .enabled)
-    }
-
-    @MainActor
-    func testRecoveryRepairsErrorWhenIntentEnabled() throws {
-        let (manager, state) = makeManager(status: .error)
-        try manager.recoverIfNeeded(intentEnabled: true)
-        XCTAssertEqual(state.unregisterCallCount, 1)
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(manager.cachedStatus, .enabled)
-    }
-
-    @MainActor
-    func testRecoverySkipsHealthyStates() throws {
-        // Intent enabled with a healthy or approval-pending state: no calls.
-        for status in [TinyBuddyLoginItemManager.Status.enabled, .notRegistered, .requiresApproval] {
-            let (manager, state) = makeManager(status: status)
-            try manager.recoverIfNeeded(intentEnabled: true)
-            XCTAssertEqual(state.registerCallCount, 0, "status=\(status)")
-            XCTAssertEqual(state.unregisterCallCount, 0, "status=\(status)")
-        }
-        // Intent disabled with stale states: no calls.
-        for status in [TinyBuddyLoginItemManager.Status.notFound, .error] {
-            let (manager, state) = makeManager(status: status)
-            try manager.recoverIfNeeded(intentEnabled: false)
-            XCTAssertEqual(state.registerCallCount, 0, "status=\(status)")
-            XCTAssertEqual(state.unregisterCallCount, 0, "status=\(status)")
-        }
-    }
-
-    @MainActor
-    func testRecoveryFailureThrowsWithoutRetry() {
-        let (manager, state) = makeManager(status: .notFound)
-        state.registerError = .denied
-        XCTAssertThrowsError(try manager.recoverIfNeeded(intentEnabled: true)) { error in
-            XCTAssertEqual(error as? TinyBuddyLoginItemError, .registrationFailed)
-        }
-        XCTAssertEqual(state.unregisterCallCount, 1)
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(manager.cachedStatus, .notFound)
-    }
-
-    @MainActor
-    func testRecoveryIgnoresFailedStaleCleanup() throws {
-        let (manager, state) = makeManager(status: .error)
-        state.unregisterError = .denied
-        try manager.recoverIfNeeded(intentEnabled: true)
-        XCTAssertEqual(state.unregisterCallCount, 1)
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(manager.cachedStatus, .enabled)
-    }
-
     // MARK: - Refresh broadcasting
 
     @MainActor
@@ -294,6 +234,46 @@ final class TinyBuddyLoginItemManagerTests: XCTestCase {
             installDirectory: "/Applications"
         )
         XCTAssertEqual(gate.status(), .unavailable)
+    }
+
+    /// The real defence for "only an installed bundle may register" is the gate
+    /// throwing, not the boolean it exposes. A bundle that carries the agent
+    /// plist but lives outside the install directory must be refused before
+    /// launchd is ever contacted.
+    func testGateRefusesToRegisterOutsideTheInstallDirectory() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TinyBuddyGateTests-\(UUID().uuidString)", isDirectory: true)
+        let bundleURL = directory.appendingPathComponent("TinyBuddy.app", isDirectory: true)
+        let launchAgents = bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: launchAgents,
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertTrue(
+            FileManager.default.createFile(
+                atPath: launchAgents
+                    .appendingPathComponent(TinyBuddyResidentAgentPolicy.plistName)
+                    .path,
+                contents: Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>".utf8)
+            )
+        )
+        let bundle = try XCTUnwrap(Bundle(url: bundleURL))
+
+        let gate = TinyBuddyResidentAgentGate.live(
+            bundle: bundle,
+            installDirectory: "/Applications"
+        )
+        XCTAssertFalse(gate.isInstalledBundle())
+        XCTAssertThrowsError(try gate.register()) { error in
+            XCTAssertEqual(
+                error as? TinyBuddyResidentAgentGate.GateError,
+                .notInstalled
+            )
+        }
     }
 
     private func loginItemManagerSource() throws -> String {

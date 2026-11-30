@@ -203,17 +203,28 @@ final class TinyBuddyResidentAgentRegistrationTests: XCTestCase {
     }
 
     func testMovedInstallIsRepairedExactlyOnce() throws {
-        let context = try makeContext(status: .enabled)
-        defer { tearDown(context) }
-        // The record still points at the previous install location.
-        var previous = TinyBuddyResidencyRecord(
-            launchedAt: context.clock.now,
-            launchSource: .agent,
-            agentRegistration: .enabled,
-            registeredBundlePath: "/Volumes/Old/TinyBuddy.app"
+        let context = try makeContext(
+            status: .enabled,
+            bundlePath: "/Volumes/Old/TinyBuddy.app",
+            installDirectory: "/Volumes/Old"
         )
-        previous.dataSourceState = .healthy
-        context.store.save(previous)
+        defer { tearDown(context) }
+        // Real production sequence: the app launched from the old location, so
+        // its record carries that path.
+        _ = context.controller.prepareLaunch(launchSource: .agent)
+        XCTAssertEqual(
+            context.controller.synchronizeRegistration(intentEnabled: true),
+            .alreadyEnabled
+        )
+        XCTAssertEqual(
+            context.store.loadRecord()?.registeredBundlePath,
+            "/Volumes/Old/TinyBuddy.app"
+        )
+
+        // The bundle is now installed at the canonical location.
+        context.gate.bundlePath = "/Applications/TinyBuddy.app"
+        context.gate.installDirectory = "/Applications"
+        context.gate.status = .enabled
 
         let outcome = context.controller.synchronizeRegistration(intentEnabled: true)
 
@@ -269,7 +280,7 @@ final class TinyBuddyResidentAgentRegistrationTests: XCTestCase {
     // MARK: - Legacy login item migration
 
     func testMigratesLegacyMainAppLoginItemOnce() throws {
-        let context = try makeContext(mainAppStatus: .enabled)
+        let context = try makeContext(status: .enabled, mainAppStatus: .enabled)
         defer { tearDown(context) }
 
         context.controller.migrateMainAppLoginItemIfNeeded()
@@ -376,6 +387,81 @@ final class TinyBuddyResidentAgentRegistrationTests: XCTestCase {
             context.controller.handoverDecision(launchSource: .user),
             .runUnsupervised(reason: "handover-recently-attempted")
         )
+    }
+
+    /// The spacing bound only exists if the next launch keeps it. `prepareLaunch`
+    /// rewrites the record, so it must carry `lastHandoverAt` forward — otherwise
+    /// a launch that cannot recognise itself as the job's child (a missing or
+    /// reshaped `XPC_SERVICE_NAME`) hands over forever, and each handover clears
+    /// the restart window so the crash-loop guard cannot stop it either.
+    func testHandoverSpacingSurvivesTheNextLaunch() throws {
+        let context = try makeContext(status: .enabled)
+        defer { tearDown(context) }
+        _ = context.controller.prepareLaunch(launchSource: .user)
+        context.controller.recordTermination(cause: .handover)
+
+        // The launchd-spawned instance comes up, but reports no launch source.
+        context.clock.advance(5)
+        XCTAssertEqual(
+            context.controller.prepareLaunch(launchSource: .unknown),
+            .proceed(launchCountInWindow: 1)
+        )
+        XCTAssertEqual(
+            context.controller.handoverDecision(launchSource: .unknown),
+            .runUnsupervised(reason: "handover-recently-attempted")
+        )
+
+        // Past the spacing it is allowed again.
+        context.clock.advance(TinyBuddyResidentAgentPolicy.handoverRetryInterval)
+        XCTAssertEqual(
+            context.controller.handoverDecision(launchSource: .unknown),
+            .handOverToAgent
+        )
+    }
+
+    /// A halted crash loop must keep the `blocked` state on disk; recording it as
+    /// a user quit would both lie and destroy the only evidence of the halt.
+    func testCrashLoopHaltKeepsTheBlockedState() throws {
+        let context = try makeContext(status: .enabled)
+        defer { tearDown(context) }
+
+        _ = context.controller.prepareLaunch(launchSource: .agent)
+        context.clock.advance(60)
+        _ = context.controller.prepareLaunch(launchSource: .agent)
+        context.clock.advance(60)
+        XCTAssertEqual(
+            context.controller.prepareLaunch(launchSource: .agent),
+            .haltCrashLoop(launchCountInWindow: 3)
+        )
+
+        context.controller.recordTermination(cause: .crashLoopHalted)
+
+        let record = try XCTUnwrap(context.store.loadRecord())
+        XCTAssertEqual(record.dataSourceState, .blocked)
+        // The window is cleared so the next manual launch can recover.
+        XCTAssertTrue(record.recentLaunchTimestamps.isEmpty)
+        XCTAssertEqual(
+            context.controller.prepareLaunch(launchSource: .user),
+            .proceed(launchCountInWindow: 1)
+        )
+    }
+
+    /// Migration only retires the legacy login item once the agent is enabled.
+    func testMigrationWaitsForAnEnabledAgent() throws {
+        let context = try makeContext(
+            status: .requiresApproval,
+            mainAppStatus: .enabled
+        )
+        defer { tearDown(context) }
+
+        context.controller.migrateMainAppLoginItemIfNeeded()
+
+        XCTAssertEqual(context.mainApp.unregisterCallCount, 0)
+
+        context.gate.status = .enabled
+        context.controller.migrateMainAppLoginItemIfNeeded()
+
+        XCTAssertEqual(context.mainApp.unregisterCallCount, 1)
     }
 
     // MARK: - Supervision handover

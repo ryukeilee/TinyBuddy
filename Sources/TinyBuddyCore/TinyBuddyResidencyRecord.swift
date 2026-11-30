@@ -225,12 +225,6 @@ public final class TinyBuddyResidencyRecordStore {
         defaults.synchronize()
     }
 
-    @discardableResult
-    public func removeRecord() -> Bool {
-        defaults.removeObject(forKey: TinyBuddyResidencyRecord.key)
-        return defaults.synchronize()
-    }
-
     // MARK: - Coding
 
     public static func encode(_ record: TinyBuddyResidencyRecord) -> [String: Any] {

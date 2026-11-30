@@ -278,7 +278,11 @@ final class TinyBuddyResidentAgentController {
         launchSource: TinyBuddyResidencyRecord.LaunchSource
     ) -> LaunchDisposition {
         let timestamp = now()
-        let previous = recordStore.loadRecord()?.recentLaunchTimestamps ?? []
+        // Inherit the previous record's bookkeeping that this launch does not
+        // re-derive. `lastHandoverAt` in particular must survive: it is what
+        // bounds the supervision handover to one attempt per retry interval.
+        let previousRecord = recordStore.loadRecord()
+        let previous = previousRecord?.recentLaunchTimestamps ?? []
         let decision = TinyBuddyResidentAgentPolicy.restartGuardDecision(
             previousLaunchTimestamps: previous,
             now: timestamp
@@ -297,11 +301,16 @@ final class TinyBuddyResidentAgentController {
             launchedAt: timestamp,
             launchSource: launchSource,
             lastHeartbeatAt: timestamp,
-            lastBoundaryCheckAt: recordStore.loadRecord()?.lastBoundaryCheckAt,
+            lastBoundaryCheckAt: previousRecord?.lastBoundaryCheckAt,
             agentRegistration: .init(status: gate.status()),
-            registeredBundlePath: gate.isInstalledBundle() ? gate.bundlePath() : nil,
+            // Not the running bundle path: `registeredBundlePath` is what the
+            // launchd job was registered with. Overwriting it here would erase
+            // the only evidence that an upgrade moved the bundle, making the
+            // repair branch below unreachable.
+            registeredBundlePath: previousRecord?.registeredBundlePath,
             launchCountInWindow: 1,
             recentLaunchTimestamps: merged,
+            lastHandoverAt: previousRecord?.lastHandoverAt,
             dataSourceState: .healthy
         )
 
@@ -444,6 +453,10 @@ final class TinyBuddyResidentAgentController {
     /// at login, and the loser would exit as a secondary — ending the session
     /// that launchd thinks it is supervising. One-shot, best-effort.
     func migrateMainAppLoginItemIfNeeded() {
+        // Only retire the legacy mechanism once the new one is confirmed: a
+        // failed or approval-pending agent registration must not leave the user
+        // with no start-at-login path at all.
+        guard gate.status() == .enabled else { return }
         let status = mainAppLoginItemStatus()
         guard status == .enabled || status == .requiresApproval else { return }
         do {

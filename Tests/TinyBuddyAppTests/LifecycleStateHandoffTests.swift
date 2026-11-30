@@ -338,6 +338,10 @@ final class LifecycleStateHandoffTests: XCTestCase {
         )
         XCTAssertTrue(startResidency.contains("residentActivityHandle.begin()"))
         XCTAssertTrue(startResidency.contains("prepareLaunch(launchSource: launchSource)"))
+        // A halted crash loop must keep the `blocked` state instead of
+        // recording itself as a user quit.
+        XCTAssertTrue(startResidency.contains("recordTermination(cause: .crashLoopHalted)"))
+        XCTAssertFalse(startResidency.contains("migrateMainAppLoginItemIfNeeded()"))
 
         // The handle disables App Nap, automatic termination and sudden
         // termination, and never asks to keep the Mac awake.
@@ -376,6 +380,12 @@ final class LifecycleStateHandoffTests: XCTestCase {
         // The handover boot request is the last thing the process does.
         let takeover = try XCTUnwrap(terminate.range(of: "requestLaunchdTakeover()"))
         XCTAssertGreaterThan(takeover.lowerBound, relinquish.lowerBound)
+        // A handover is not a quit: the open session must stay in the journal
+        // for the launchd-spawned instance instead of being finalized as an app
+        // termination.
+        XCTAssertTrue(
+            terminate.contains("if !isPerformingReset && !isResidencyHandoverPending {")
+        )
     }
 
     /// Registration and repair happen in the deferred-startup phase, through the
@@ -387,6 +397,20 @@ final class LifecycleStateHandoffTests: XCTestCase {
         XCTAssertTrue(deferred.contains("residentAgentController.synchronizeRegistration("))
         XCTAssertFalse(deferred.contains("recoverIfNeeded("))
         XCTAssertTrue(deferred.contains("requestResidencyHandoverIfNeeded()"))
+        // The legacy login item is retired only after the agent is confirmed, so
+        // a failed registration never leaves the user with neither mechanism.
+        let registrationSync = try XCTUnwrap(
+            deferred.range(of: "residentAgentController.synchronizeRegistration(")
+        )
+        let migration = try XCTUnwrap(
+            deferred.range(of: "residentAgentController.migrateMainAppLoginItemIfNeeded()")
+        )
+        XCTAssertGreaterThan(migration.lowerBound, registrationSync.lowerBound)
+        let launch = try launchBlock(in: app)
+        XCTAssertFalse(
+            launch.contains("migrateMainAppLoginItemIfNeeded()"),
+            "migration must not run before registration is confirmed"
+        )
         // A build-directory launch unregisters the agent on purpose, so its
         // "not registered" status must never be folded back into user intent.
         XCTAssertTrue(deferred.contains("if shouldReconcileLaunchAtLoginIntent {"))

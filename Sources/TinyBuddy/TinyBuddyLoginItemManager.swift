@@ -130,28 +130,6 @@ final class TinyBuddyLoginItemManager {
         refreshStatus()
     }
 
-    /// Bounded repair for stale registrations (upgrade, reinstall, or app path
-    /// replacement): only when the intent is enabled and the system reports
-    /// `.notFound` or `.error`. A healthy state is never touched and
-    /// `.requiresApproval` never loops automatically. Single-shot; a failure
-    /// throws a typed error without retrying.
-    func recoverIfNeeded(intentEnabled: Bool) throws {
-        guard intentEnabled,
-              cachedStatus == .notFound || cachedStatus == .error else {
-            return
-        }
-        // A stale registration left behind by a replaced installation can make
-        // register() fail; clearing it first keeps the repair bounded. A
-        // failing cleanup is logged and ignored, never fatal.
-        try? unregisterHandler()
-        do {
-            try registerHandler()
-        } catch {
-            throw TinyBuddyLoginItemError.registrationFailed
-        }
-        refreshStatus()
-    }
-
     private static func productionStatus() -> Status {
         switch TinyBuddyResidentAgentGate.live().status() {
         case .enabled:

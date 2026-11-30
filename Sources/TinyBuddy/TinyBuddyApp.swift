@@ -620,13 +620,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         switch residentAgentController.prepareLaunch(launchSource: launchSource) {
         case .proceed:
-            residentAgentController.migrateMainAppLoginItemIfNeeded()
             residentAgentController.startHeartbeatObservers()
         case .haltCrashLoop:
             tinyBuddyStartupLogger.error(
                 "Resident launch guard halted startup after repeated restarts"
             )
-            residentAgentController.recordTermination(cause: .graceful)
+            // `.crashLoopHalted`, not `.graceful`: the record must keep the
+            // `blocked` state the guard just wrote instead of claiming the user
+            // quit. Exit 0 so launchd does not revive the loop.
+            residentAgentController.recordTermination(cause: .crashLoopHalted)
             residentActivityHandle.end()
             Darwin.exit(TinyBuddyResidentAgentPolicy.exitStatus(for: .graceful))
         }
@@ -889,6 +891,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if shouldReconcileLaunchAtLoginIntent {
             configCoordinator.reconcileLaunchAtLoginIntent()
         }
+        // Retire the legacy `SMAppService.mainApp` login item only after the
+        // agent is confirmed enabled, so a failed or approval-pending
+        // registration never leaves the user with no start-at-login path.
+        residentAgentController.migrateMainAppLoginItemIfNeeded()
         requestResidencyHandoverIfNeeded()
 
         gitActivityRefreshCoordinator.start(
@@ -1374,6 +1380,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    /// The settings toggle persists the intent through a 0.3 s coalesced write,
+    /// so the handover deliberately waits for it to land before terminating.
+    private func scheduleResidencyHandoverAfterIntentPersists() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, !self.isTerminating, !self.isPerformingReset else { return }
+            self.requestResidencyHandoverIfNeeded()
+        }
+    }
+
     /// A build-directory launch unregisters the resident agent on purpose (the
     /// job would point at a temporary executable), so its `.notRegistered`
     /// status says nothing about what the user asked for. Folding that state
@@ -1386,6 +1401,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleLaunchAtLoginChangeRequested(enabled: Bool) {
         do {
             try configCoordinator.proposeLaunchAtLoginChange(enabled)
+            if enabled {
+                // Registering the agent does not make *this* process the job's
+                // child, so `kill -9` would still not be recovered. Hand over
+                // once, after the coalesced intent write has landed, so
+                // residency is real for the rest of the session instead of only
+                // from the next launch.
+                scheduleResidencyHandoverAfterIntentPersists()
+            }
         } catch {
             // The settings view already surfaced the failure; only the
             // persisted intent must not move.
@@ -1432,7 +1455,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // session journal write is atomic and immediate. During a reset the
         // session journal has already been removed and the engine must not
         // finalize (and thereby recreate) pre-reset sessions.
-        if !isPerformingReset {
+        if !isPerformingReset && !isResidencyHandoverPending {
+            // A handover is not a quit: the open session must survive in the
+            // journal so the launchd-spawned instance takes it over, instead of
+            // being finalized as an app termination.
             focusSessionBridge?.handleTerminate()
             // The finalize publication is normally delivered through an async
             // main-queue callback that is not guaranteed to run before the

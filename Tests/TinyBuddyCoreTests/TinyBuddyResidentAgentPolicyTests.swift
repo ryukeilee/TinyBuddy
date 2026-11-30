@@ -6,28 +6,23 @@ final class TinyBuddyResidentAgentPolicyTests: XCTestCase {
     // MARK: - Install-path registration scope
 
     func testInstalledBundleRegisters() {
-        XCTAssertEqual(
-            TinyBuddyResidentAgentPolicy.registrationDecision(
-                bundlePath: "/Applications/TinyBuddy.app"
-            ),
-            .register
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath("/Applications/TinyBuddy.app")
         )
     }
 
     func testInstallDirectoryOverrideIsHonoured() {
-        XCTAssertEqual(
-            TinyBuddyResidentAgentPolicy.registrationDecision(
-                bundlePath: "/Users/dev/Applications/TinyBuddy.app",
+        XCTAssertTrue(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath(
+                "/Users/dev/Applications/TinyBuddy.app",
                 installDirectory: "/Users/dev/Applications"
-            ),
-            .register
+            )
         )
-        XCTAssertEqual(
-            TinyBuddyResidentAgentPolicy.registrationDecision(
-                bundlePath: "/Users/dev/Applications/TinyBuddy.app",
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath(
+                "/Users/dev/Applications/TinyBuddy.app",
                 installDirectory: "/Applications"
-            ),
-            .unregister
+            )
         )
     }
 
@@ -36,9 +31,8 @@ final class TinyBuddyResidentAgentPolicyTests: XCTestCase {
         // at a path that disappears on the next build.
         let derivedData = "/Users/dev/Library/Developer/Xcode/DerivedData/TinyBuddy-abc123/"
             + "Build/Products/Debug/TinyBuddy.app"
-        XCTAssertEqual(
-            TinyBuddyResidentAgentPolicy.registrationDecision(bundlePath: derivedData),
-            .unregister
+        XCTAssertFalse(
+            TinyBuddyResidentAgentPolicy.isInstalledBundlePath(derivedData)
         )
     }
 
@@ -244,6 +238,22 @@ final class TinyBuddyResidentAgentPolicyTests: XCTestCase {
             XCTAssertNotEqual(TinyBuddyResidentAgentPolicy.exitStatus(for: cause), 0)
             XCTAssertNil(TinyBuddyResidentAgentPolicy.recordedDataSourceState(for: cause))
         }
+    }
+
+    func testCrashLoopHaltStopsTheLoopAndKeepsTheBlockedEvidence() {
+        XCTAssertEqual(
+            TinyBuddyResidentAgentPolicy.relaunchExpectation(for: .crashLoopHalted),
+            .noRelaunch
+        )
+        // Exit 0 so launchd's `SuccessfulExit = false` does not revive the loop.
+        XCTAssertEqual(TinyBuddyResidentAgentPolicy.exitStatus(for: .crashLoopHalted), 0)
+        // The `blocked` state written by the guard is the only evidence of the
+        // halt, so it must not be overwritten with `stoppedByUser`.
+        XCTAssertNil(
+            TinyBuddyResidentAgentPolicy.recordedDataSourceState(for: .crashLoopHalted)
+        )
+        // The window is cleared so the next manual launch can try again.
+        XCTAssertTrue(TinyBuddyResidentAgentPolicy.clearsRestartWindow(for: .crashLoopHalted))
     }
 
     func testHandoverExitsCleanlyAndDoesNotClaimAUserQuit() {
