@@ -31,6 +31,57 @@ final class WidgetFallbackRenderingTests: XCTestCase {
 
     // MARK: - Helpers
 
+    private func stalePresentation(
+        dayIdentifier: String,
+        timeZone: TimeZone,
+        retainedDataWrittenAt: Date? = nil
+    ) -> TinyBuddyDisplayPresentation {
+        TinyBuddyDisplayPresentation(
+            snapshot: makeSnapshot(dayIdentifier: dayIdentifier),
+            activitySnapshot: makeActivity(focusBlocks: 3, commits: 1, project: "OldProject"),
+            refreshStatus: nil,
+            dataAvailability: .stale,
+            onboardingCompleted: true,
+            locale: Locale(identifier: "zh_CN"),
+            timeZone: timeZone,
+            retainedDataWrittenAt: retainedDataWrittenAt
+        )
+    }
+
+    private func widgetSource() throws -> String {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        return try String(
+            contentsOf: root
+                .appendingPathComponent("Widget")
+                .appendingPathComponent("TinyBuddyWidget")
+                .appendingPathComponent("TinyBuddyWidget.swift"),
+            encoding: .utf8
+        )
+    }
+
+    private func block(
+        in source: String,
+        startingAt marker: String
+    ) throws -> String {
+        let start = try XCTUnwrap(
+            source.range(of: marker),
+            "missing \"\(marker)\" in the Widget source"
+        )
+        let rest = source[start.upperBound...]
+        let end = try XCTUnwrap(
+            rest.range(of: "\n    }"),
+            "unterminated \"\(marker)\" in the Widget source"
+        )
+        return String(rest[..<end.lowerBound])
+    }
+
+    private func occurrences(of needle: String, in source: String) -> Int {
+        source.components(separatedBy: needle).count - 1
+    }
+
     private func makeSnapshot(dayIdentifier: String, focusCount: Int = 5, completionCount: Int = 3) -> TinyBuddySnapshot {
         TinyBuddySnapshot(
             status: .idle,
@@ -175,6 +226,109 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         )
         verifyPresentation(presentation)
         XCTAssertNotNil(presentation.dataDateText)
+        // A stale panel keeps the retained numbers, so it must carry the moment
+        // those numbers belong to instead of rendering an empty panel.
+        XCTAssertTrue(presentation.showsActivityMetrics)
+        XCTAssertEqual(presentation.staleCutoffText, "截至 07-24")
+    }
+
+    /// The retained snapshot of another day is what a `.stale` Widget renders:
+    /// its numbers stay, and the cutoff badge keeps them honest.
+    func testStalePresentationRendersRetainedCombinedSnapshotNumbersWithCutoff() throws {
+        let retained = makeSnapshot(dayIdentifier: staleDayIdentifier, focusCount: 2, completionCount: 1)
+        let update = store.updateActivitySlice(
+            makeActivity(focusBlocks: 6, commits: 9, project: "StaleProject"),
+            activityRevision: 1,
+            fallbackSnapshot: retained
+        )
+        XCTAssertTrue(update.didPersist)
+
+        let combined = try XCTUnwrap(store.loadReadOnly())
+        XCTAssertEqual(combined.dayIdentifier, staleDayIdentifier)
+
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let presentation = TinyBuddyDisplayPresentation(
+            snapshot: combined.snapshot,
+            activitySnapshot: combined.activitySnapshot,
+            focusHistoryPublication: combined.focusHistoryPublication,
+            refreshStatus: nil,
+            dataAvailability: .stale,
+            onboardingCompleted: true,
+            locale: Locale(identifier: "zh_CN"),
+            timeZone: zone
+        )
+
+        XCTAssertEqual(presentation.state, .stale)
+        XCTAssertTrue(presentation.showsActivityMetrics)
+        XCTAssertEqual(presentation.focusCount, 6)
+        XCTAssertEqual(presentation.completionCount, 9)
+        XCTAssertEqual(presentation.focusCountText, "6")
+        XCTAssertEqual(presentation.completionCountText, "9")
+        XCTAssertEqual(presentation.staleCutoffText, "截至 07-23")
+
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            let layout = TinyBuddyDisplayLayout(
+                presentation: presentation,
+                environment: TinyBuddyDisplayEnvironment(size: size)
+            )
+            XCTAssertTrue(layout.showsRetainedDataBadge, size.rawValue)
+        }
+        for size in [TinyBuddyDisplayLayoutSize.compact, .expanded] {
+            let layout = TinyBuddyDisplayLayout(
+                presentation: presentation,
+                environment: TinyBuddyDisplayEnvironment(size: size)
+            )
+            XCTAssertTrue(layout.showsMetrics, "\(size.rawValue) must keep the retained numbers")
+        }
+    }
+
+    /// The cutoff belongs to the retained snapshot, not to the clock: only a
+    /// write instant that falls on the snapshot's own local day may contribute
+    /// a time, and a snapshot from another day never gets one.
+    func testStaleCutoffComesFromTheRetainedSnapshotNotTheClock() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let sameDayWrite = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 7, day: 23, hour: 8, minute: 5))
+        )
+        let nextDayWrite = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 7, day: 24, hour: 9, minute: 30))
+        )
+
+        let sameDay = stalePresentation(
+            dayIdentifier: staleDayIdentifier,
+            timeZone: zone,
+            retainedDataWrittenAt: sameDayWrite
+        )
+        XCTAssertEqual(sameDay.state, .stale)
+        XCTAssertEqual(sameDay.staleCutoffText, "截至 07-23 08:05")
+
+        let unrelatedWrite = stalePresentation(
+            dayIdentifier: staleDayIdentifier,
+            timeZone: zone,
+            retainedDataWrittenAt: nextDayWrite
+        )
+        XCTAssertEqual(
+            unrelatedWrite.staleCutoffText,
+            "截至 07-23",
+            "a write instant from another day must never be attached to retained data"
+        )
+
+        // The current clock is never a source for the badge: a snapshot that is
+        // not today keeps the day-only form even when `Date()` is the write
+        // instant.
+        let notToday = String(
+            format: "%04d-07-23",
+            calendar.component(.year, from: Date()) - 1
+        )
+        let clockWritten = stalePresentation(
+            dayIdentifier: notToday,
+            timeZone: zone,
+            retainedDataWrittenAt: Date()
+        )
+        XCTAssertEqual(clockWritten.state, .stale)
+        XCTAssertEqual(clockWritten.staleCutoffText, "截至 07-23")
     }
 
     // MARK: - Loading data
@@ -190,6 +344,35 @@ final class WidgetFallbackRenderingTests: XCTestCase {
             timeZone: TimeZone(identifier: "Asia/Shanghai")!
         )
         verifyPresentation(presentation)
+    }
+
+    /// `.loading` says what it is doing and shows no numbers, so it also has no
+    /// cutoff badge to show next to them.
+    func testLoadingPresentationRendersNoRetainedNumbersOrBadge() {
+        let presentation = TinyBuddyDisplayPresentation(
+            snapshot: makeSnapshot(dayIdentifier: dayIdentifier),
+            activitySnapshot: makeActivity(focusBlocks: 12, commits: 15, project: "TinyBuddy"),
+            refreshStatus: nil,
+            dataAvailability: .loading,
+            onboardingCompleted: true,
+            locale: Locale(identifier: "zh_CN"),
+            timeZone: TimeZone(identifier: "Asia/Shanghai")!
+        )
+
+        XCTAssertEqual(presentation.title, "正在获取今日数据")
+        XCTAssertFalse(presentation.showsActivityMetrics)
+        XCTAssertNil(presentation.staleCutoffText)
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            for textScale in TinyBuddyDisplayTextScale.allCases {
+                let layout = TinyBuddyDisplayLayout(
+                    presentation: presentation,
+                    environment: TinyBuddyDisplayEnvironment(size: size, textScale: textScale)
+                )
+                let context = "\(size.rawValue)/\(textScale.rawValue)"
+                XCTAssertFalse(layout.showsMetrics, context)
+                XCTAssertFalse(layout.showsRetainedDataBadge, context)
+            }
+        }
     }
 
     // MARK: - Failed data
@@ -285,7 +468,6 @@ final class WidgetFallbackRenderingTests: XCTestCase {
     }
 
     // MARK: - Focusing state
-
     func testPresentationWhenStatusIsFocusing() {
         let activity = makeActivity(focusBlocks: 1, commits: 0)
         let presentation = TinyBuddyDisplayPresentation(
@@ -294,5 +476,80 @@ final class WidgetFallbackRenderingTests: XCTestCase {
         )
         verifyPresentation(presentation)
         XCTAssertFalse(presentation.statusTitle.lowercased().contains("idle"), "Focusing status should not show idle title")
+    }
+
+    // MARK: - Widget view wiring for the retained cutoff badge
+
+    /// The badge is a rendering contract, so assert it at the source level: the
+    /// Widget target is outside SwiftPM and the only compile gate for this file
+    /// is the Xcode Widget build.
+    func testWidgetRendersRetainedCutoffBadgeFromTheSharedPresentation() throws {
+        let source = try widgetSource()
+
+        // The badge text may only come from the shared presentation, which
+        // derives it from the retained snapshot's own day and write instant.
+        // A Widget-formatted timestamp would misdate retained data.
+        XCTAssertTrue(
+            source.contains(
+                "if layout.showsRetainedDataBadge, let staleCutoffText = presentation.staleCutoffText {"
+            ),
+            "the badge must be gated by the shared layout policy"
+        )
+        XCTAssertTrue(source.contains("Text(staleCutoffText)"))
+        XCTAssertEqual(
+            occurrences(of: "presentation.staleCutoffText", in: source),
+            3,
+            "the badge and both accessibility descriptions must read the shared cutoff"
+        )
+        XCTAssertFalse(
+            source.contains("DateFormatter"),
+            "the Widget must not format its own cutoff timestamp"
+        )
+
+        let badge = try block(in: source, startingAt: "private var retainedDataBadge: some View {")
+        XCTAssertFalse(badge.contains("entry.date"))
+        XCTAssertFalse(badge.contains("Date()"))
+
+        // Every family and rendering-mode body renders the badge with the
+        // retained numbers it scopes.
+        XCTAssertEqual(
+            occurrences(of: "retainedDataBadge", in: source),
+            5,
+            "one declaration plus the four view bodies"
+        )
+        for body in ["simplifiedSmallBody", "simplifiedMediumBody", "smallBody", "mediumBody"] {
+            let bodySource = try block(in: source, startingAt: "private var \(body): some View {")
+            XCTAssertTrue(bodySource.contains("retainedDataBadge"), body)
+        }
+
+        // VoiceOver must hear the cutoff together with the numbers it scopes.
+        let accessibilityLabel = try block(
+            in: source,
+            startingAt: "private var widgetAccessibilityLabel: String {"
+        )
+        XCTAssertTrue(accessibilityLabel.contains("parts.append(staleCutoffText)"))
+        let bottomPanelLabel = try block(
+            in: source,
+            startingAt: "private var mediumBodyBottomPanelLabel: String {"
+        )
+        XCTAssertTrue(bottomPanelLabel.contains("parts.append(staleCutoffText)"))
+    }
+
+    /// A `.stale` panel keeps the retained day focus total, but never claims a
+    /// live or current-week focus state for it.
+    func testWidgetStaleFocusMetricComesFromTheRetainedPublicationOnly() throws {
+        let source = try widgetSource()
+
+        let metric = try block(in: source, startingAt: "private var focusMetricDuration: TimeInterval? {")
+        XCTAssertTrue(metric.contains("if presentation.state == .stale {"))
+        XCTAssertTrue(metric.contains("entry.focusHistoryPublication?.currentDayDuration(at: entry.date)"))
+        XCTAssertTrue(metric.contains("visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)"))
+
+        // The live-focus summaries stay gated by the activity state.
+        let visible = try block(
+            in: source,
+            startingAt: "private var visibleFocusHistoryPublication: FocusHistoryPublication? {"
+        )
+        XCTAssertTrue(visible.contains("guard presentation.state.isActivityState else { return nil }"))
     }
 }
