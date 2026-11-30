@@ -274,7 +274,7 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
                     isRefreshing: true,
                     onboardingCompleted: true
                 ),
-                "数据加载中",
+                "正在获取今日数据",
                 nil
             )
         ]
@@ -299,6 +299,185 @@ final class GitActivityExperiencePresentationTests: XCTestCase {
         XCTAssertEqual(refreshFailedWithUsableData.title, "今日无活动")
         XCTAssertEqual(refreshFailedWithUsableData.action, .rescan)
         XCTAssertTrue(refreshFailedWithUsableData.message.contains("刷新"))
+    }
+
+    /// `.stale` keeps its honest data-quality state while the retained
+    /// snapshot's numbers stay visible next to the cutoff they belong to. The
+    /// state is never promoted to an activity state, and the copy keeps naming
+    /// the numbers as retained data.
+    func testStalePresentationKeepsHonestStateWhileExposingRetainedNumbers() {
+        let retainedWrittenAt = instant("2026-07-18T09:05:00Z")
+        let presentation = stalePresentation(
+            activity: retainedActivity(focus: 2, completion: 3),
+            dayIdentifier: "2026-07-18",
+            retainedDataWrittenAt: retainedWrittenAt
+        )
+
+        XCTAssertEqual(presentation.state, .stale)
+        XCTAssertEqual(presentation.state.priority, 80)
+        XCTAssertFalse(presentation.state.isActivityState)
+        XCTAssertEqual(presentation.title, "数据已过期")
+        XCTAssertEqual(
+            presentation.message,
+            "当前快照不属于今天；以下数字来自上次可信快照，刷新完成后会更新。"
+        )
+        XCTAssertEqual(presentation.action, .rescan)
+        XCTAssertEqual(presentation.actionTitle, "刷新数据")
+
+        XCTAssertTrue(presentation.showsActivityMetrics)
+        XCTAssertEqual(presentation.completionCount, 3)
+        XCTAssertEqual(presentation.completionCountText, "3")
+        XCTAssertEqual(presentation.staleCutoffText, "截至 07-18 09:05")
+
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            for textScale in TinyBuddyDisplayTextScale.allCases {
+                let layout = TinyBuddyDisplayLayout(
+                    presentation: presentation,
+                    environment: TinyBuddyDisplayEnvironment(
+                        size: size,
+                        textScale: textScale
+                    )
+                )
+                let label = "\(size.rawValue)/\(textScale.rawValue)"
+                // The HUD and both Widget sizes render retained numbers; the
+                // accessibility text scale keeps its existing Widget rule of
+                // hiding the metric panels.
+                let expectsMetrics = size == .standard || textScale == .standard
+                XCTAssertEqual(layout.showsMetrics, expectsMetrics, label)
+                // The retained-data badge is semantic, so it survives every
+                // size and text scale whenever the cutoff exists.
+                XCTAssertTrue(layout.showsRetainedDataBadge, label)
+            }
+        }
+    }
+
+    /// The HUD-facing bridge only re-maps the legacy state; it must not carry a
+    /// second copy of the stale copy, and the retained numbers must come from
+    /// the shared presentation because the legacy `.failed` state reports no
+    /// metrics.
+    func testHudBridgeCarriesStalePresentationWithoutSeparateCopy() {
+        let presentation = stalePresentation(
+            activity: retainedActivity(focus: 2, completion: 3),
+            retainedDataWrittenAt: instant("2026-07-18T09:05:00Z")
+        )
+        let hudPresentation = GitActivityExperiencePresentation.make(
+            from: presentation
+        )
+
+        XCTAssertEqual(hudPresentation.state, .failed)
+        XCTAssertEqual(hudPresentation.title, presentation.title)
+        XCTAssertEqual(hudPresentation.title, "数据已过期")
+        XCTAssertEqual(hudPresentation.message, presentation.message)
+        XCTAssertEqual(hudPresentation.systemImage, presentation.systemImage)
+        XCTAssertEqual(hudPresentation.action, .rescan)
+        XCTAssertEqual(hudPresentation.actionTitle, presentation.actionTitle)
+
+        XCTAssertTrue(presentation.showsActivityMetrics)
+        XCTAssertFalse(hudPresentation.state.showsActivityMetrics)
+    }
+
+    /// The cutoff is a property of the retained snapshot, never of the clock:
+    /// a write instant from another day is dropped instead of being attached to
+    /// older data.
+    func testStaleCutoffComesFromRetainedSnapshotDayNotTheClock() {
+        let sameDay = stalePresentation(
+            activity: retainedActivity(),
+            dayIdentifier: "2026-07-18",
+            retainedDataWrittenAt: instant("2026-07-18T09:05:00Z")
+        )
+        XCTAssertEqual(sameDay.staleCutoffText, "截至 07-18 09:05")
+
+        let nextDayWrite = stalePresentation(
+            activity: retainedActivity(),
+            dayIdentifier: "2026-07-18",
+            retainedDataWrittenAt: instant("2026-07-19T09:05:00Z")
+        )
+        XCTAssertEqual(nextDayWrite.staleCutoffText, "截至 07-18")
+        XCTAssertTrue(nextDayWrite.showsActivityMetrics)
+
+        // A snapshot that is not today keeps the day-only form even when the
+        // caller passes the current instant as the write time.
+        let notToday = stalePresentation(
+            activity: retainedActivity(),
+            dayIdentifier: "2020-01-02",
+            retainedDataWrittenAt: Date()
+        )
+        XCTAssertEqual(notToday.state, .stale)
+        XCTAssertEqual(notToday.staleCutoffText, "截至 01-02")
+        XCTAssertTrue(notToday.showsActivityMetrics)
+    }
+
+    /// `.loading` has no usable snapshot at all, so it must not render numbers
+    /// or a retained cutoff even when a snapshot and a write instant are
+    /// supplied.
+    func testLoadingPresentationHasNoNumbersAndNoCutoff() {
+        let presentation = TinyBuddyDisplayPresentation(
+            snapshot: TinyBuddySnapshot(
+                status: .focusing,
+                stats: DailyStats(
+                    dayIdentifier: "2026-07-18",
+                    focusCount: 0,
+                    completionCount: 0
+                )
+            ),
+            activitySnapshot: retainedActivity(focus: 2, completion: 3),
+            dataAvailability: .loading,
+            isRefreshing: true,
+            retainedDataWrittenAt: instant("2026-07-18T09:05:00Z")
+        )
+
+        XCTAssertEqual(presentation.state, .loading)
+        XCTAssertEqual(presentation.title, "正在获取今日数据")
+        XCTAssertNil(presentation.action)
+        XCTAssertNil(presentation.actionTitle)
+        XCTAssertFalse(presentation.showsActivityMetrics)
+        XCTAssertNil(presentation.staleCutoffText)
+
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            let layout = TinyBuddyDisplayLayout(
+                presentation: presentation,
+                environment: TinyBuddyDisplayEnvironment(size: size)
+            )
+            XCTAssertFalse(layout.showsMetrics, size.rawValue)
+            XCTAssertFalse(layout.showsRetainedDataBadge, size.rawValue)
+        }
+    }
+
+    private func stalePresentation(
+        activity: GitTodayActivitySnapshot,
+        dayIdentifier: String = "2026-07-18",
+        retainedDataWrittenAt: Date? = nil,
+        timeZone: TimeZone = TimeZone(identifier: "UTC")!
+    ) -> TinyBuddyDisplayPresentation {
+        TinyBuddyDisplayPresentation(
+            snapshot: TinyBuddySnapshot(
+                status: .focusing,
+                stats: DailyStats(
+                    dayIdentifier: dayIdentifier,
+                    focusCount: 0,
+                    completionCount: 0
+                )
+            ),
+            activitySnapshot: activity,
+            dataAvailability: .stale,
+            timeZone: timeZone,
+            retainedDataWrittenAt: retainedDataWrittenAt
+        )
+    }
+
+    private func retainedActivity(
+        focus: Int = 2,
+        completion: Int = 3
+    ) -> GitTodayActivitySnapshot {
+        GitTodayActivitySnapshot(
+            focusBlockCount: focus,
+            commitCount: completion,
+            recentProjectName: "TinyBuddy"
+        )
+    }
+
+    private func instant(_ value: String) -> Date {
+        ISO8601DateFormatter().date(from: value)!
     }
 
     private func makePresentation(

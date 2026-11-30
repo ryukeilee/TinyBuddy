@@ -79,6 +79,33 @@ final class PetViewUnifiedDisplaySourceTests: XCTestCase {
 """))
     }
 
+    /// A retained `.stale` presentation renders its numbers through the same
+    /// shared presentation and layout as every other data state: the HUD gates
+    /// the metric panels on `displayLayout.showsMetrics`, so a retained
+    /// snapshot keeps its numbers next to the date it belongs to instead of
+    /// being hidden by a HUD-local stale branch.
+    func testHUDRendersRetainedStaleNumbersThroughSharedLayout() throws {
+        let source = try petViewSource()
+
+        XCTAssertTrue(source.contains("if displayLayout.showsMetrics {"))
+        XCTAssertTrue(source.contains("value: presentation.completionCountText"))
+        XCTAssertTrue(
+            source.contains(#"parts.append("完成：\(presentation.completionCountText)")"#)
+        )
+        XCTAssertTrue(source.contains("if layout.showsDataDate,"))
+        XCTAssertTrue(
+            source.contains("let dataDateText = presentation.dataDateText")
+        )
+        XCTAssertTrue(
+            source.contains(#".accessibilityLabel("数据日期：\(dataDateText)")"#)
+        )
+
+        // No HUD-local stale branch may suppress the retained numbers or their
+        // date; the state stays owned by the shared presentation. This covers
+        // both a `case .stale` switch arm and a `state == .stale` guard.
+        XCTAssertFalse(source.contains(".stale"))
+    }
+
     private func petViewSource() throws -> String {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
