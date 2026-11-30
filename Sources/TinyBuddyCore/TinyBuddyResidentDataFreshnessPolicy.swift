@@ -292,6 +292,18 @@ public enum TinyBuddyResidentDataFreshnessPolicy {
         boundedThrottle(interval) * freshnessBudgetMultiplier
     }
 
+    /// Inverts ``freshnessBudget(forThrottle:)``.
+    ///
+    /// A checkpoint carries the budget it was evaluated with, and a verdict that
+    /// is republished later needs the throttle behind that budget. Keeping the
+    /// inversion here — right next to the forward mapping — is what stops the two
+    /// from silently drifting if the budget ever stops being a bare scalar
+    /// multiple of a clamped throttle.
+    public static func throttleInterval(forBudget budget: TimeInterval) -> TimeInterval {
+        guard budget.isFinite, budget > 0 else { return 1 }
+        return boundedThrottle(budget / freshnessBudgetMultiplier)
+    }
+
     private static func boundedThrottle(_ interval: TimeInterval) -> TimeInterval {
         guard interval.isFinite, interval > 0 else { return 1 }
         return min(interval, maximumThrottleInterval)

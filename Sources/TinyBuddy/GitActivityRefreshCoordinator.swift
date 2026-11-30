@@ -530,7 +530,7 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
         self.continuityRecordProvider = continuityRecordProvider
         self.activeTimeContext = initialTimeContext
         let initialRefreshStatus = refreshStatusStore.load()
-        if initialRefreshStatus?.outcome == .succeeded || initialRefreshStatus?.outcome == .partial {
+        if initialRefreshStatus?.outcome.countsAsSuccessfulRefresh == true {
             self.lastSuccessfulRefreshAt = initialRefreshStatus?.refreshedAt
         }
         self.lastWidgetContent = PublishedWidgetContent(
@@ -851,7 +851,7 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
         timeContext: TinyBuddyTimeContext
     ) -> TinyBuddyResidentDataFreshnessAssessment {
         let persistedStatus = refreshStatusStore.load()
-        if persistedStatus?.outcome == .succeeded || persistedStatus?.outcome == .partial {
+        if persistedStatus?.outcome.countsAsSuccessfulRefresh == true {
             lastSuccessfulRefreshAt = persistedStatus?.refreshedAt
         }
         let committedInputs = residentFreshnessInputProvider()
@@ -2204,7 +2204,7 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
         // Persist the new state before asking WidgetKit to read it. This keeps
         // Timeline reloads from racing against the previous refresh status.
         refreshStatusStore.save(preliminaryStatus)
-        if outcome == .succeeded || outcome == .partial {
+        if outcome.countsAsSuccessfulRefresh {
             lastSuccessfulRefreshAt = refreshedAt
         }
 

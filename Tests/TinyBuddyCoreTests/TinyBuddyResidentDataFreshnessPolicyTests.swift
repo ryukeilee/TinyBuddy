@@ -534,3 +534,80 @@ final class TinyBuddyResidentDataFreshnessCheckpointTests: XCTestCase {
         XCTAssertTrue(checkpoint.assessment.boundaryCheckIsDue)
     }
 }
+
+final class TinyBuddyResidentDataFreshnessBudgetTests: XCTestCase {
+    func testThrottleInverseRoundTripsTheBudget() {
+        for throttle: TimeInterval in [1, 60, 300, 600, 1200, 1800, 3600, 86_400] {
+            let budget = TinyBuddyResidentDataFreshnessPolicy.freshnessBudget(forThrottle: throttle)
+            let recovered = TinyBuddyResidentDataFreshnessPolicy.throttleInterval(forBudget: budget)
+            XCTAssertEqual(
+                TinyBuddyResidentDataFreshnessPolicy.freshnessBudget(forThrottle: recovered),
+                budget,
+                "throttle \(throttle) must round-trip through its budget"
+            )
+        }
+    }
+
+    func testThrottleInverseKeepsTheHardCeiling() {
+        // A budget can never describe a throttle larger than the maximum, so the
+        // inverse stays clamped even for an over-sized budget.
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.throttleInterval(
+                forBudget: 24 * 60 * 60
+            ),
+            TinyBuddyResidentDataFreshnessPolicy.maximumThrottleInterval
+        )
+    }
+
+    func testThrottleInverseDoesNotDropTheBudgetMultiplier() {
+        // A discriminating case: budget 120 s describes a 60 s throttle, so the
+        // budget a republished verdict is judged against stays 120 s — never
+        // 240 s. Dropping the multiplier from the inverse would keep an age of
+        // 200 s healthy instead of degraded.
+        let throttle = TinyBuddyResidentDataFreshnessPolicy.throttleInterval(forBudget: 120)
+        XCTAssertEqual(throttle, 60)
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.freshnessBudget(forThrottle: throttle),
+            120
+        )
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            TinyBuddyResidentDataFreshnessInput(
+                now: Date(timeIntervalSince1970: 2_000_000),
+                dayIdentifier: "2033-05-18",
+                lastSuccessfulRefreshAt: Date(timeIntervalSince1970: 2_000_000 - 200),
+                currentThrottleInterval: throttle,
+                committedDayIdentifier: "2033-05-18",
+                committedRevision: 1,
+                lastBoundaryCheckAt: Date(timeIntervalSince1970: 2_000_000)
+            )
+        )
+        XCTAssertEqual(assessment.freshnessBudget, 120)
+        XCTAssertEqual(assessment.state, .degraded)
+    }
+
+    func testInvalidBudgetsFallBackToOneSecond() {
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.throttleInterval(forBudget: 0),
+            1
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.throttleInterval(forBudget: -60),
+            1
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.throttleInterval(forBudget: .infinity),
+            1
+        )
+    }
+}
+
+final class GitActivityRefreshOutcomeSuccessTests: XCTestCase {
+    func testOnlySucceededAndPartialCountAsSuccessful() {
+        XCTAssertTrue(GitActivityRefreshOutcome.succeeded.countsAsSuccessfulRefresh)
+        XCTAssertTrue(GitActivityRefreshOutcome.partial.countsAsSuccessfulRefresh)
+        // A skipped or failed refresh must never advance a successful-refresh
+        // watermark or overwrite committed data.
+        XCTAssertFalse(GitActivityRefreshOutcome.skipped.countsAsSuccessfulRefresh)
+        XCTAssertFalse(GitActivityRefreshOutcome.failed.countsAsSuccessfulRefresh)
+    }
+}

@@ -881,7 +881,7 @@ final class PetViewModel: ObservableObject {
         if let currentDayIdentifier,
            TinyBuddyTimeContext.isValidDayIdentifier(currentDayIdentifier) {
             let status = refreshStatusStore.load()
-            let lastSuccessfulRefreshAt = status?.outcome == .succeeded || status?.outcome == .partial
+            let lastSuccessfulRefreshAt = status?.outcome.countsAsSuccessfulRefresh == true
                 ? status?.refreshedAt
                 : nil
             assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
@@ -889,8 +889,8 @@ final class PetViewModel: ObservableObject {
                     now: dateProvider(),
                     dayIdentifier: currentDayIdentifier,
                     lastSuccessfulRefreshAt: lastSuccessfulRefreshAt,
-                    currentThrottleInterval: checkpointAssessment.freshnessBudget
-                        / TinyBuddyResidentDataFreshnessPolicy.freshnessBudgetMultiplier,
+                    currentThrottleInterval: TinyBuddyResidentDataFreshnessPolicy
+                        .throttleInterval(forBudget: checkpointAssessment.freshnessBudget),
                     committedDayIdentifier: committedSnapshot?.dayIdentifier,
                     committedRevision: committedRevision,
                     lastBoundaryCheckAt: existingRecord?.lastBoundaryCheckAt
