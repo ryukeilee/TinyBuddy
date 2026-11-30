@@ -1570,6 +1570,198 @@ final class GitActivityRefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.committedActivityPairs.last?.current.focusBlockCount, 2)
     }
 
+    func testDayBoundaryTimerPostsFreshnessCheckpointForToday() throws {
+        let harness = makeHarness(authorizedRoots: [])
+        harness.advanceCurrentDate(by: 12 * 60 * 60 - 0.8)
+        harness.performAndWaitForStatusCount(1) {
+            harness.coordinator.start()
+        }
+
+        harness.advanceCurrentDate(by: 1)
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+
+        let checkpoint = try XCTUnwrap(
+            harness.freshnessCheckpoints.last { $0.trigger == .dayBoundary }
+        )
+        XCTAssertEqual(checkpoint.dayIdentifier, harness.currentDayIdentifier)
+        XCTAssertEqual(checkpoint.dayIdentifier, "2026-07-03")
+        XCTAssertFalse(checkpoint.assessment.sanitizedDiagnosticLine.contains("/"))
+    }
+
+    func testWakeCheckpointsPostWithoutDayChangeOrAdditionalRefresh() {
+        let harness = makeHarness()
+        harness.performAndWaitForRefresh {
+            harness.coordinator.start()
+        }
+        harness.coordinator.handleDidResignActive()
+        let dayIdentifier = harness.currentDayIdentifier
+
+        harness.postWorkspaceNotification(named: NSWorkspace.didWakeNotification)
+        harness.postWorkspaceNotification(named: NSWorkspace.screensDidWakeNotification)
+        harness.postWorkspaceNotification(named: NSWorkspace.sessionDidBecomeActiveNotification)
+
+        let checkpoints = harness.freshnessCheckpoints.filter { $0.trigger == .wake }
+        XCTAssertEqual(checkpoints.count, 3)
+        XCTAssertTrue(checkpoints.allSatisfy { $0.dayIdentifier == dayIdentifier })
+        XCTAssertTrue(checkpoints.allSatisfy { $0.assessment.refresh == .none })
+        XCTAssertEqual(harness.scriptRunCount, 1)
+    }
+
+    func testFailedRefreshPostsFreshnessCheckpointAndPreservesCommittedSnapshot() throws {
+        let harness = makeHarness()
+        harness.setScriptRunnerHook { runCount in
+            if runCount == 1 {
+                harness.setActivitySnapshot(
+                    focusBlockCount: 2,
+                    commitCount: 3,
+                    recentProjectName: "Trusted"
+                )
+            }
+        }
+        harness.performAndWaitForRefresh {
+            harness.coordinator.start()
+        }
+        let committed = harness.combinedSnapshot
+        struct ScriptFailure: Error {}
+        harness.setScriptRunnerHook { _ in throw ScriptFailure() }
+        harness.advanceMonotonicTime(by: 61)
+
+        harness.performAndWaitForStatusCount(2) {
+            harness.postWorkspaceNotification(named: NSWorkspace.didWakeNotification)
+        }
+
+        let checkpoint = try XCTUnwrap(harness.freshnessCheckpoints.last)
+        XCTAssertEqual(checkpoint.trigger, .wake)
+        XCTAssertEqual(checkpoint.assessment.committedRevision, committed.map { Int($0.revision) })
+        XCTAssertNotNil(checkpoint.assessment.successfulRefreshAge)
+        XCTAssertEqual(harness.lastRefreshStatus?.outcome, .failed)
+        XCTAssertEqual(harness.combinedSnapshot, committed)
+    }
+
+    func testSkippedRefreshPostsFreshnessCheckpointAndPreservesCommittedSnapshot() throws {
+        let harness = makeHarness(authorizedRoots: [])
+        let committed = harness.seedCombinedSnapshot(
+            activity: GitTodayActivitySnapshot(
+                focusBlockCount: 4,
+                commitCount: 5,
+                recentProjectName: "Trusted"
+            )
+        )
+        harness.performAndWaitForStatusCount(1) {
+            harness.coordinator.start()
+        }
+
+        harness.performAndWaitForStatusCount(2) {
+            harness.postWorkspaceNotification(named: NSWorkspace.didWakeNotification)
+        }
+
+        let checkpoint = try XCTUnwrap(harness.freshnessCheckpoints.last)
+        XCTAssertEqual(checkpoint.trigger, .wake)
+        XCTAssertEqual(checkpoint.assessment.committedRevision, Int(committed.revision))
+        XCTAssertEqual(harness.lastRefreshStatus?.outcome, .skipped)
+        XCTAssertEqual(harness.scriptRunCount, 0)
+        XCTAssertEqual(harness.combinedSnapshot, committed)
+    }
+
+    func testBlockedFreshnessCheckpointReplacesRefreshForNewDay() throws {
+        let harness = makeHarness()
+        harness.performAndWaitForRefresh {
+            harness.coordinator.start()
+        }
+        harness.advanceCurrentDate(by: 12 * 60 * 60)
+
+        harness.performAndWaitForScriptRunCount(2) {
+            harness.coordinator.handleTimeEnvironmentChanged(harness.currentTimeContext)
+        }
+        harness.performAndWaitForStatusCount(2) {}
+
+        let checkpoint = try XCTUnwrap(harness.freshnessCheckpoints.last)
+        XCTAssertEqual(checkpoint.trigger, .timeEnvironmentChanged)
+        XCTAssertEqual(checkpoint.dayIdentifier, harness.currentDayIdentifier)
+        XCTAssertEqual(checkpoint.assessment.state, .blocked)
+        XCTAssertEqual(checkpoint.assessment.refresh, .force(.dayRollover))
+        XCTAssertEqual(harness.scriptRunCount, 2)
+    }
+
+    func testDegradedAndMissedScheduleFreshnessCheckpointsForceWakeRefresh() throws {
+        let harness = makeHarness()
+        harness.performAndWaitForRefresh {
+            harness.coordinator.start()
+        }
+
+        harness.advanceCurrentDate(by: 601)
+        harness.performAndWaitForStatusCount(2) {
+            harness.coordinator.handleDidWake()
+        }
+        let degraded = try XCTUnwrap(harness.freshnessCheckpoints.last)
+        XCTAssertEqual(degraded.assessment.state, .degraded)
+        XCTAssertEqual(degraded.assessment.refresh, .force(.staleBeyondBudget))
+        XCTAssertEqual(harness.scriptRunCount, 2)
+
+        harness.advanceCurrentDate(by: 301)
+        harness.performAndWaitForStatusCount(3) {
+            harness.coordinator.handleDidWake()
+        }
+        let missedSchedule = try XCTUnwrap(harness.freshnessCheckpoints.last)
+        XCTAssertEqual(missedSchedule.assessment.state, .healthy)
+        XCTAssertEqual(missedSchedule.assessment.refresh, .force(.missedSchedule))
+        XCTAssertEqual(harness.scriptRunCount, 3)
+    }
+
+    func testSameDayFreshnessCheckpointsAreIdempotent() throws {
+        let harness = makeHarness()
+        harness.performAndWaitForRefresh {
+            harness.coordinator.start()
+        }
+        let committed = try XCTUnwrap(harness.combinedSnapshot)
+        let dayIdentifier = harness.currentDayIdentifier
+        harness.coordinator.handleDidResignActive()
+        harness.setLastBoundaryCheckAt(harness.currentDate)
+
+        harness.coordinator.handleDidWake()
+        harness.advanceCurrentDate(by: 1)
+        harness.coordinator.handleScreensDidWake()
+
+        let checkpoints = harness.freshnessCheckpoints
+        XCTAssertEqual(checkpoints.count, 2)
+        XCTAssertTrue(checkpoints.allSatisfy { $0.dayIdentifier == dayIdentifier })
+        XCTAssertEqual(checkpoints.map(\.assessment.committedRevision), [Int(committed.revision), Int(committed.revision)])
+        XCTAssertGreaterThanOrEqual(
+            checkpoints[1].assessment.committedRevision ?? -1,
+            checkpoints[0].assessment.committedRevision ?? -1
+        )
+        XCTAssertTrue(checkpoints.allSatisfy { $0.assessment.refresh == .none })
+        XCTAssertEqual(harness.scriptRunCount, 1)
+    }
+
+    func testPostWakeFreshnessCheckpointMeetsConformanceWindow() throws {
+        let harness = makeHarness()
+        harness.advanceCurrentDate(by: 12 * 60 * 60 - 10)
+        harness.performAndWaitForRefresh {
+            harness.coordinator.start()
+        }
+        harness.coordinator.handleWillSleep()
+        harness.advanceCurrentDate(by: 20)
+        let wakeAt = harness.currentDate
+
+        harness.performAndWaitForStatusCount(2) {
+            harness.postWorkspaceNotification(named: NSWorkspace.didWakeNotification)
+        }
+
+        let checkpoint = try XCTUnwrap(
+            harness.freshnessCheckpoints.first { $0.trigger == .wake }
+        )
+        XCTAssertEqual(checkpoint.dayIdentifier, harness.currentDayIdentifier)
+        XCTAssertTrue(
+            TinyBuddyResidentDataFreshnessPolicy.meetsWakeConformance(
+                dayIdentifier: harness.currentDayIdentifier,
+                checkedDayIdentifier: checkpoint.dayIdentifier,
+                wakeAt: wakeAt,
+                checkedAt: harness.currentDate
+            )
+        )
+    }
+
     func testDidWakeNotificationTriggersRefreshAndWidgetReload() {
         let harness = makeHarness()
         harness.setScriptRunnerHook { runCount in
@@ -1847,7 +2039,7 @@ final class GitActivityRefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.widgetReloadCount, 2)
 
         harness.authorizedRoots = [URL(fileURLWithPath: "/Authorized/TinyBuddyProject")]
-        harness.performAndWaitForWidgetReloadCount(2) {
+        harness.performAndWaitForScriptRunCount(2) {
             harness.postWorkspaceNotification(named: NSWorkspace.sessionDidBecomeActiveNotification)
         }
 
@@ -2827,6 +3019,7 @@ private final class RefreshHarness: @unchecked Sendable {
     private let combinedSnapshotStore: TinyBuddyCombinedSnapshotStore
     private let sharedSnapshotDiagnosticRecorder: TinyBuddySharedSnapshotDiagnosticRecorder
     private var statusObserver: NSObjectProtocol?
+    private var freshnessCheckpointObserver: NSObjectProtocol?
 
     /// Deterministic clock driving queued directory-recovery retries. Kept on
     /// the harness so tests fire retries on virtual time instead of waiting on
@@ -3017,6 +3210,14 @@ private final class RefreshHarness: @unchecked Sendable {
                     lastObservedDayIdentifier: "",
                     lastObservedTimeZoneIdentifier: ""
                 )
+            },
+            residentFreshnessInputProvider: { [state, combinedSnapshotStore] in
+                let snapshot = combinedSnapshotStore.readValidated().snapshot
+                return (
+                    committedDayIdentifier: snapshot?.dayIdentifier,
+                    committedRevision: snapshot.flatMap { Int(exactly: $0.revision) },
+                    lastBoundaryCheckAt: state.freshnessLastBoundaryCheckAt
+                )
             }
         )
         statusObserver = statusNotificationCenter.addObserver(
@@ -3040,11 +3241,24 @@ private final class RefreshHarness: @unchecked Sendable {
         state.onStatusChange = { [weak self] _ in
             self?.fulfillPendingRefreshExpectation()
         }
+        freshnessCheckpointObserver = statusNotificationCenter.addObserver(
+            forName: TinyBuddyResidentDataFreshnessCheckpoint.notificationName,
+            object: nil,
+            queue: nil
+        ) { [state] notification in
+            guard let checkpoint = TinyBuddyResidentDataFreshnessCheckpoint(userInfo: notification.userInfo) else {
+                return
+            }
+            state.freshnessCheckpoints.append(checkpoint)
+        }
     }
 
     deinit {
         if let statusObserver {
             statusNotificationCenter.removeObserver(statusObserver)
+        }
+        if let freshnessCheckpointObserver {
+            statusNotificationCenter.removeObserver(freshnessCheckpointObserver)
         }
     }
 
@@ -3060,6 +3274,7 @@ private final class RefreshHarness: @unchecked Sendable {
     var currentTimeContext: TinyBuddyTimeContext { timeEnvironment.capture()! }
     var lastRefreshStatus: GitActivityRefreshStatus? { refreshStatusStore.load() }
     var statusHistory: [GitActivityRefreshStatus] { state.statusHistory }
+    var freshnessCheckpoints: [TinyBuddyResidentDataFreshnessCheckpoint] { state.freshnessCheckpoints }
     var diagnosticEventIdentifiers: [String] { state.diagnosticEventIdentifiers }
     var latestHiddenDiagnosticSummary: TinyBuddyHiddenSnapshotDiagnosticSummary? {
         sharedSnapshotDiagnosticRecorder.latestSummary
@@ -3166,6 +3381,10 @@ private final class RefreshHarness: @unchecked Sendable {
 
     func setScriptMetrics(_ metrics: GitRefreshScriptMetrics?) {
         state.scriptMetrics = metrics
+    }
+
+    func setLastBoundaryCheckAt(_ date: Date?) {
+        state.freshnessLastBoundaryCheckAt = date
     }
 
     func seedCombinedSnapshot(
@@ -3424,6 +3643,8 @@ private final class RefreshHarness: @unchecked Sendable {
         var validatedSnapshotReadCount = 0
         var validatedSnapshotReadFailures: [Int: TinyBuddySharedSnapshotReason] = [:]
         var statusHistory: [GitActivityRefreshStatus] = []
+        var freshnessCheckpoints: [TinyBuddyResidentDataFreshnessCheckpoint] = []
+        var freshnessLastBoundaryCheckAt: Date?
         var diagnosticEventIdentifiers: [String] = []
         var combinedSnapshotWriteWasOnMainThread: Bool?
         var repositoryChangeMonitor: TestGitRepositoryChangeMonitor?
