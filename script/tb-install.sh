@@ -8,6 +8,7 @@ SCHEME="$APP_NAME"
 BUNDLE_ID="com.ryukeili.TinyBuddy"
 WIDGET_BUNDLE_ID="com.ryukeili.TinyBuddy.TinyBuddyWidgetExtension"
 APP_GROUP="group.com.ryukeili.TinyBuddy"
+APP_GROUP_PREFERENCES_PLIST="${APP_GROUP_PREFERENCES_PLIST:-$HOME/Library/Group Containers/$APP_GROUP/Library/Preferences/$APP_GROUP.plist}"
 DEVELOPMENT_TEAM="JYL9G28DP3"
 XCODEPROJ="$ROOT/TinyBuddy.xcodeproj"
 DERIVED_DATA="${DERIVED_DATA:-$ROOT/.build/xcode}"
@@ -19,6 +20,10 @@ XCODEBUILD_BIN="${XCODEBUILD_BIN:-/usr/bin/xcodebuild}"
 PLUGINKIT_BIN="${PLUGINKIT_BIN:-/usr/bin/pluginkit}"
 SECURITY_BIN="${SECURITY_BIN:-/usr/bin/security}"
 PLIST_BUDDY_BIN="${PLIST_BUDDY_BIN:-/usr/libexec/PlistBuddy}"
+LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-/bin/launchctl}"
+CODESIGN_BIN="${CODESIGN_BIN:-/usr/bin/codesign}"
+PLUTIL_BIN="${PLUTIL_BIN:-/usr/bin/plutil}"
+RESIDENCY_ASSERT_TIMEOUT="${RESIDENCY_ASSERT_TIMEOUT:-30}"
 PROFILE_TEMP_DIR=""
 USE_PROFILED_SIGNING=0
 WIDGET_REGISTRATION_PRESERVED=0
@@ -357,5 +362,69 @@ info "启动 ..."
 open -n "$INSTALL_APP"
 for _ in $(seq 1 20); do pgrep -x "$APP_NAME" >/dev/null 2>&1 && break; sleep 0.25; done
 pgrep -x "$APP_NAME" >/dev/null 2>&1 || fail "启动失败"
+
+# ── 4b. 安装后 resident agent 断言 ──────────────────────
+RESIDENT_PLIST="$INSTALL_APP/Contents/Library/LaunchAgents/com.ryukeili.TinyBuddy.resident.plist"
+[ -f "$RESIDENT_PLIST" ] || fail "embedded resident agent plist 缺失: $RESIDENT_PLIST"
+if ! resident_plist_lint="$("$PLUTIL_BIN" -lint "$RESIDENT_PLIST" 2>&1)"; then
+  fail "embedded resident agent plist 无效: $resident_plist_lint"
+fi
+if ! resident_codesign_output="$("$CODESIGN_BIN" --verify --deep --strict "$INSTALL_APP" 2>&1)"; then
+  fail "安装包签名验证失败: $resident_codesign_output"
+fi
+
+info "等待 resident agent 就绪 ..."
+resident_wait_iterations=$((RESIDENCY_ASSERT_TIMEOUT * 2))
+resident_verified=0
+resident_attempt=0
+while [ "$resident_attempt" -lt "$resident_wait_iterations" ]; do
+  resident_description="$("$LAUNCHCTL_BIN" print "gui/$(id -u)/com.ryukeili.TinyBuddy.resident" 2>&1)" || resident_description=""
+  resident_state="$(printf '%s\n' "$resident_description" | sed -n -E 's/^[[:space:]]*state = (.*)$/\1/p' | head -n 1)"
+  resident_pid="$(printf '%s\n' "$resident_description" | sed -n -E 's/^[[:space:]]*pid = (.*)$/\1/p' | head -n 1)"
+  resident_program="$(printf '%s\n' "$resident_description" | sed -n -E 's/^[[:space:]]*program = (.*)$/\1/p' | head -n 1)"
+  case "$resident_pid" in
+    ''|*[!0-9]*) resident_pid="" ;;
+  esac
+  if [ "$resident_state" = "running" ] && [ -n "$resident_pid" ] && \
+     [ "$(canonical_filesystem_path "$resident_program")" = "$(canonical_filesystem_path "$INSTALL_APP/Contents/MacOS/$APP_NAME")" ]; then
+    resident_verified=1
+    break
+  fi
+  resident_attempt=$((resident_attempt + 1))
+  sleep 0.5
+done
+# 应用只在「启动时登录」意图开启时才注册常驻 agent，因此意图关闭是文档化的
+# 前置条件，不是安装失败：显式关闭时给出警告而不是回滚一个本来可用的安装。
+# 读不到意图（配置尚未写出 / 存储不可用）不算关闭，仍然 fail closed。
+residency_intent_state() {
+  local value
+  if [ ! -f "$APP_GROUP_PREFERENCES_PLIST" ]; then
+    printf 'unavailable\n'
+    return 0
+  fi
+  value="$("$PLIST_BUDDY_BIN" -c 'Print :tinybuddy.appConfig.payload.v1:launchAtLoginEnabled' \
+    "$APP_GROUP_PREFERENCES_PLIST" 2>/dev/null || true)"
+  case "$value" in
+    true|1) printf 'enabled\n' ;;
+    false|0) printf 'disabled\n' ;;
+    *) printf 'unavailable\n' ;;
+  esac
+}
+if [ "$resident_verified" -eq 1 ]; then
+  ok "resident agent 运行中: pid=$resident_pid program=$resident_program"
+else
+  case "$(residency_intent_state)" in
+    disabled)
+      printf '[tb] WARNING: 启动时登录未启用（launchAtLoginEnabled=0），跳过 resident agent 运行断言；在 App 内启用后再验证\n' >&2
+      ;;
+    enabled)
+      fail "resident agent 未就绪: state=${resident_state:-absent} pid=${resident_pid:-absent} program=${resident_program:-absent}"
+      ;;
+    *)
+      fail "无法确认「启动时登录」意图（launchAtLoginEnabled 不可读），无法断言 resident agent: state=${resident_state:-absent} pid=${resident_pid:-absent} program=${resident_program:-absent}"
+      ;;
+  esac
+fi
+
 INSTALL_COMMITTED=1
 ok "$APP_NAME 运行中"

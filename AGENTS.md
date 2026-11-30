@@ -15,7 +15,8 @@ TinyBuddy is a Swift 6.0 (swiftLanguageMode .v6) macOS 14 project with both Swif
 - `Resources/TinyBuddyApp/` and `Resources/TinyBuddyWidget/` contain Info.plist, entitlements, and app/widget resources (including `Assets.xcassets` for app icons).
 - `script/build_and_run.sh` is the main local build, launch, install, and verification entry point.
 - `script/update_git_completion_count.sh` performs the launch-time Git refresh and writes shared daily-activity data, including content-validated repository fingerprint caching for incremental scans and the path-free development interruption scene (last validated repository, branch, working-tree summary, recent commit) into the app-group preferences plist; `script/benchmark_git_refresh.sh` exercises accuracy, incremental latency, resource use, cancellation, and repository-change invalidation scoping against disposable repositories; `script/verify_resource_stability.sh` is the opt-in macOS lifecycle/resource verifier; `script/regression_gate.sh` is the comprehensive performance, energy & stability regression gate (reuses benchmark and resource scripts, adds cold/warm start, Widget reload, and multi-cycle refresh measurements).
-- `script/tb-install.sh` 是本地 Debug 构建、签名、安装和启动入口。仅在本机可找到 `xcodegen`，且 `project.yml` 或 `Sources/`、`Widget/`、`Tests/` 中的 `.swift`/`.yml` 文件比 `TinyBuddy.xcodeproj/project.pbxproj` 新时，才自动重新生成工程；这不是完整的文件增删检测，也不能替代缺失工程的手动生成。
+- `script/verify_residency.sh` is the read-only installed residency verifier: `--status`, `--restart-check`, `--watch-rollover`, `--idle-power N`, plus `--dry-run`/`--help`/`--app PATH`/`--verifier PATH`; exactly one mode is required, and `--restart-check` is the only mode that terminates the supervised app (it `kill -9`s it and requires a supervised relaunch inside 60 s, refusing a bundle outside the install directory). `--status` builds the shared snapshot verifier into the package scratch path when neither the environment variable nor `--verifier` supplies one; it never writes the app group, snapshot, residency record, launchd or the installed bundle.
+- `script/tb-install.sh` 是本地 Debug 构建、签名、安装和启动入口（安装后断言 bundle 内 resident agent plist、安装副本签名与 `launchctl print` 指向已安装路径；「启动时登录」关闭时给警告而不是回滚）。仅在本机可找到 `xcodegen`，且 `project.yml` 或 `Sources/`、`Widget/`、`Tests/` 中的 `.swift`/`.yml` 文件比 `TinyBuddy.xcodeproj/project.pbxproj` 新时，才自动重新生成工程；这不是完整的文件增删检测，也不能替代缺失工程的手动生成。
 - `script/local_build_env.sh` sets up isolated SwiftPM module cache and scratch paths for repository wrapper builds.
 - `script/process_resource_probe.swift` is a lightweight CLI that samples `proc_pid_rusage(RUSAGE_INFO_V4)` for a given PID and outputs CSV — used by the regression gate.
 - `project.yml` 是 `TinyBuddy.xcodeproj` 的权威配置。修改目标、bundle、entitlements、签名或增删 `Sources/`、`Widget/` 中的源文件后，重新生成工程；已生成的工程不会自动收录新文件。`script/tb-install.sh` 的自动生成仅满足上述工具和时间戳条件时生效。
@@ -44,6 +45,7 @@ TinyBuddy is a Swift 6.0 (swiftLanguageMode .v6) macOS 14 project with both Swif
 - `./script/build_and_run.sh release-verify` verifies the installed signed app matches the current Release build, checks WidgetKit registration, and proves the running app and widget executable paths and hashes come from the installed bundle. It uses the same install-directory override.
 - `./script/build_and_run.sh release-acceptance` is the single terminal release gate. It holds a kernel-backed lock on the canonical install target, isolates default signed DerivedData by canonical repository/install target, runs `swift test`, builds and verifies the signed Release candidate, performs the transactional real install plus same-version reinstall, then runs a fresh installed-runtime verification. Parent HUP/INT/TERM waits for active-stage rollback before unlock. Per-stage logs and atomic status records are stored under `$TMPDIR/TinyBuddyReleaseEvidence` by default; only an `overall.status` with `state=passed` plus `release-complete` created after lock cleanup is terminal success evidence.
 - `./script/verify_resource_stability.sh --help` documents the optional interactive lifecycle/resource verifier. Its default run is 600 seconds, so use it only when the change or task requires stability evidence.
+- `./script/verify_residency.sh --status` proves an installed, launched TinyBuddy data source (embedded plist, signature, launchd job, residency record, today's committed snapshot, residency log); `./script/verify_residency.sh --idle-power 3600` runs the one-hour idle-power protocol on an otherwise idle machine. Both are required for installed-bundle residency evidence and neither writes to the app group, snapshot, residency record, launchd or the installed bundle; `--restart-check` is the only terminating mode. Residency evidence also requires the persisted "Start at Login" intent to be enabled, because the app only registers the agent job when that preference is on.
 - There is no separate lint command. Use the compiler, affected tests, shell syntax checks, and `git diff --check` as the relevant static gates.
 
 ## Architecture & Coding Conventions
@@ -107,6 +109,31 @@ The `GitActivityRefreshCoordinator` serializes manual, timer, wake, repository-c
 - The expected local-day identifier for an activity commit is captured on the main thread and passed down to the refresh queue work; the commit path must never read the coordinator's mutable `activeTimeContext` from the background queue. A successful refresh also cancels any recovery retries that were already scheduled by a prior failure, so a queued retry cannot consume the reset budget or mark directory recovery as permanently exhausted.
 - A repository-change refresh invalidates discovery only for the repository paths that actually changed: `GitRepositoryChangeMonitor.affectedRepositoryPaths` derives the directory that owns the changed `.git` entry (a `<name>.git` component keeps its parent directory, a `.gitmodules` file keeps its own directory) and falls back to the containing watched scan root whenever that path is not a resolvable repository directory, so the script still receives at least today's scan-root scope and a removed repository is still resynchronized. The script validates an invalidation path as *within* an authorized scan root rather than equal to one, retains every cached repository outside those paths (reported as `retained_cached_repository_count`, with `evicted_repository_count` and `invalidated_path_count` next to `recomputed_repository_count` on the `TINYBUDDY_REFRESH_METRICS` line), and rescans an inside-root path with the enclosing authorized root's depth budget and relative exclusion anchor so a narrower rescan can neither discover a repository below the configured scan depth nor bypass an exclusion.
 
+### Residency
+
+- The resident data source is one embedded user LaunchAgent labelled
+  `com.ryukeili.TinyBuddy.resident` that tracks the app executable itself; it
+  adds no helper process, no second snapshot writer, and no extra entitlement.
+  Registration is only allowed for a bundle directly inside the install
+  directory (default `/Applications`), so a DerivedData build never owns the
+  job.
+- Exit semantics: a graceful quit exits 0 and is never revived by launchd
+  (`KeepAlive = { SuccessfulExit = false }`); an unsuccessful exit (crash,
+  `SIGKILL`, watchdog) is restarted after `ThrottleInterval`; a bounded
+  restart guard (3 launches inside 5 minutes) halts a crash loop and records
+  `blocked`. Intentional exits clear the restart window.
+- The `tinybuddy.residency.v1` app-group record is separate from the combined
+  snapshot: it carries schema version, instance role, launch source and time,
+  the committed day identifier and revision, heartbeat and boundary stamps, the
+  registration status, the registered bundle path (a bundle path is the only
+  path it may hold), bounded launch bookkeeping including the supervision
+  handover stamp, and the data-source state. It
+  never carries repository paths or project names and is written only by the
+  primary app instance.
+- Residency never requests an idle-sleep assertion and does not keep the Mac
+  awake; data freshness is reported as `healthy`/`degraded`/`blocked` from
+  `TinyBuddyResidentDataFreshnessPolicy`.
+
 ## Testing & Definition of Done
 
 Tests use XCTest. Add core coverage under `Tests/TinyBuddyCoreTests/` and app-facing coverage under `Tests/TinyBuddyAppTests/`. Name files with the `Tests.swift` suffix and test methods with the `test` prefix. Prefer deterministic dependencies such as isolated `UserDefaults`, fixed calendars, fixed dates, and stubbed process/script inputs. Reusable test helpers (`DeterministicRandom`, `DeterministicScheduler`, `EventTimeline`, `FaultScenario`) live in `Tests/TinyBuddyAppTests/Helpers/`.
@@ -123,6 +150,7 @@ Before editing, classify the task's impact from the planned files, dependency di
 - Focus session, transaction log, data repair, time calibration, or combined snapshot changes must run the relevant filtered core and app tests. Add `script/regression_gate.sh --quick` only when the changed behavior crosses those subsystem boundaries or affects performance/resource stability.
 - Use real Git fixtures for behavior that depends on reflog ordering, object rewriting, common-dir identity, worktrees, or filesystem aliases; do not replace those cases with only synthetic reflog text.
 - Build/signing/widget/launch changes require the smallest relevant `build_and_run.sh` mode. `release-install`、`release-acceptance` 和 `script/tb-install.sh` 都会安装或替换 App，执行前必须取得明确的外部写入授权。 复用规则统一见上一条「Do not repeat a passed expensive gate on unchanged inputs」：`release-install` 成功后即为终态安装证据，仅在出现使其失效的改动或证据不完整时才重跑 `release-verify`；成功的 `release-acceptance` 取代同一输入的 `swift test`、`release-install` 与 `release-verify`。
+- Residency and `verify_residency.sh` changes require installed-bundle residency evidence (`./script/verify_residency.sh --status`, and `--idle-power 3600` for power changes); this cannot be replaced by unit tests, and `--restart-check` is the only mode that terminates the app. Treat these as Module/contract-level at minimum because they cross the process/launchd boundary. Residency gates presuppose the persisted "Start at Login" intent is enabled; `script/tb-install.sh` asserts the embedded plist and signature unconditionally, warns instead of rolling back only when the intent is explicitly off, and fails closed when the intent cannot be read, while the release gates and `--status` fail closed with `hint=enable-start-at-login`.
 - Do not report release acceptance from a lower-level stage, a run without `release-complete`, or a run whose evidence directory contains a failed or missing stage.
 - Before completion, inspect the focused diff and `git status`, run `git diff --check`, and report only commands actually executed plus any unverified risk.
 

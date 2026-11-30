@@ -2392,7 +2392,8 @@ final class BuildAndRunScriptTests: XCTestCase {
             "environment-preflight",
             "primary-install",
             "same-version-reinstall",
-            "final-fresh-verification"
+            "final-fresh-verification",
+            "residency-verification"
         ]
         var previousOffset = -1
         for stage in requiredStages {
@@ -2408,6 +2409,107 @@ final class BuildAndRunScriptTests: XCTestCase {
         XCTAssertTrue(script.contains("local|signed)"))
         XCTAssertTrue(script.contains("$MODE requires TINYBUDDY_SIGNING_MODE=local or signed"))
         XCTAssertTrue(script.contains("SIGNING_ARGS=(CODE_SIGNING_ALLOWED=NO)"))
+    }
+
+    func testReleaseAcceptanceVerifiesResidencyAfterTheFreshRuntimeCheck() throws {
+        let script = try buildAndRunScript()
+        let acceptance = try XCTUnwrap(shellFunction(named: "run_release_acceptance_stages", in: script))
+
+        let freshOffset = try XCTUnwrap(
+            acceptance.range(of: "final-fresh-verification")
+        ).lowerBound.utf16Offset(in: acceptance)
+        let residencyOffset = try XCTUnwrap(
+            acceptance.range(of: "residency-verification")
+        ).lowerBound.utf16Offset(in: acceptance)
+        XCTAssertLessThan(freshOffset, residencyOffset)
+        XCTAssertTrue(acceptance.contains("verify_installed_residency"))
+    }
+
+    func testVerifyModeAssertsResidencyForTheLaunchedBundle() throws {
+        let script = try buildAndRunScript()
+        let block = modeBlock("--verify|verify", in: script)
+
+        XCTAssertTrue(block.contains("verify_resident_agent_contract \"$APP_BUNDLE\""))
+    }
+
+    func testResidencyAssertionOnlyAppliesToTheCanonicalInstalledBundle() throws {
+        let script = try buildAndRunScript()
+        let functions = try [
+            "canonical_filesystem_path",
+            "run_residency_status_assertion",
+            "verify_resident_agent_contract"
+        ]
+            .map { try XCTUnwrap(shellFunction(named: $0, in: script)) }
+            .joined(separator: "\n")
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyResidencyContractTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let installDirectory = temporaryDirectory.appendingPathComponent("Applications")
+        try FileManager.default.createDirectory(at: installDirectory, withIntermediateDirectories: true)
+        let installedApp = installDirectory.appendingPathComponent("TinyBuddy.app")
+        try FileManager.default.createDirectory(
+            at: installedApp.appendingPathComponent("Contents/MacOS"),
+            withIntermediateDirectories: true
+        )
+        let derivedDataApp = temporaryDirectory
+            .appendingPathComponent("DerivedData/Build/Products/Debug/TinyBuddy.app")
+        try FileManager.default.createDirectory(at: derivedDataApp, withIntermediateDirectories: true)
+
+        let record = temporaryDirectory.appendingPathComponent("verifier-invocations")
+        let passingVerifier = temporaryDirectory.appendingPathComponent("passing-verifier.sh")
+        try writeExecutable("""
+        #!/bin/bash
+        printf '%s\\n' "$TINYBUDDY_RESIDENCY_APP" >>\(shellQuote(record.path))
+        printf 'RESIDENCY status=ok checks=6 app=%s\\n' "$TINYBUDDY_RESIDENCY_APP"
+        exit 0
+        """, to: passingVerifier)
+        let failingVerifier = temporaryDirectory.appendingPathComponent("failing-verifier.sh")
+        try writeExecutable("""
+        #!/bin/bash
+        printf 'RESIDENCY status=failed checks=6 failures=1\\n' >&2
+        exit 1
+        """, to: failingVerifier)
+
+        func probe(bundle: String, verifier: URL) throws -> (
+            exitCode: Int32,
+            standardOutput: String,
+            standardError: String
+        ) {
+            try runBash("""
+            set -uo pipefail
+            APP_NAME=TinyBuddy
+            INSTALL_DIR=\(shellQuote(installDirectory.path))
+            INSTALLED_APP=\(shellQuote(installedApp.path))
+            APP_GROUP_PREFERENCES_PLIST=/tmp/tinybuddy-residency-group.plist
+            RESIDENCY_VERIFIER=\(shellQuote(verifier.path))
+            RELEASE_VERIFIER_BINARY=""
+            LAUNCHCTL_BIN=/bin/launchctl
+            CODESIGN_BIN=/usr/bin/codesign
+            LOG_BIN=/usr/bin/log
+            PS_BIN=/bin/ps
+            CURRENT_USER_UID=501
+            \(functions)
+            verify_resident_agent_contract \(shellQuote(bundle))
+            """)
+        }
+
+        let canonical = try probe(bundle: installedApp.path, verifier: passingVerifier)
+        XCTAssertEqual(canonical.exitCode, 0, canonical.standardError)
+        XCTAssertTrue(canonical.standardOutput.contains("asserting the resident data source"))
+        XCTAssertTrue(canonical.standardOutput.contains("RESIDENCY status=ok"))
+        XCTAssertEqual(
+            try String(contentsOf: record, encoding: .utf8),
+            "\(installedApp.path)\n"
+        )
+
+        let failed = try probe(bundle: installedApp.path, verifier: failingVerifier)
+        XCTAssertEqual(failed.exitCode, 1)
+        XCTAssertTrue(failed.standardError.contains("RESIDENCY status=failed"))
+
+        try FileManager.default.removeItem(at: record)
+        let buildProduct = try probe(bundle: derivedDataApp.path, verifier: passingVerifier)
+        XCTAssertEqual(buildProduct.exitCode, 0, buildProduct.standardError)
+        XCTAssertTrue(buildProduct.standardOutput.contains("residency assertion skipped"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
     }
 
     func testReleaseVerificationRequiresRunningAppAndWidgetFromInstalledBundle() throws {

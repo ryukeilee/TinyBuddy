@@ -142,6 +142,63 @@ running executables to come from the configured installed bundle. Exact paths
 and SHA-256/code-directory hashes
 prevent LaunchServices or WidgetKit caches from producing a false pass.
 
+## Resident Data Source
+
+TinyBuddy keeps its day data moving through one embedded user LaunchAgent,
+`com.ryukeili.TinyBuddy.resident`, rather than a helper process or a second
+snapshot writer:
+
+- **Resident form.** The job tracks the app executable itself
+  (`Contents/MacOS/TinyBuddy`) and adds no helper process, no second snapshot
+  writer, and no extra entitlement. Registration is only allowed for a bundle
+  that lives directly inside the install directory (default `/Applications`),
+  so a DerivedData build never owns the launchd job. Registration also follows
+  the persisted "Start at Login" intent: with that preference off the app does
+  not register the job, so residency evidence requires the preference to be on
+  (the release gates and `--status` fail with `hint=enable-start-at-login`,
+  while `script/tb-install.sh` warns instead of rolling back a good install when
+  the preference is explicitly off, and still fails closed when the persisted
+  intent cannot be read).
+- **Exit semantics.** A graceful quit exits 0 and is never revived, so "Quit"
+  means quit; an unsuccessful exit (crash, `SIGKILL`, watchdog) is restarted by
+  launchd after `ThrottleInterval`. A bounded restart guard (3 launches inside
+  5 minutes) halts a crash loop and records `blocked` instead of looping
+  forever. See `TinyBuddyResidentAgentPolicy` for the exit-status mapping.
+- **Sleep semantics.** Residency never requests an idle-sleep assertion and does
+  not keep the Mac awake. After wake or foreground activation the app
+  republishes real state; the local-day boundary is re-checked on wake and at
+  the boundary; data freshness is reported as `healthy`/`degraded`/`blocked` in
+  the separate `tinybuddy.residency.v1` app-group record.
+- **Power measurement.** `./script/verify_residency.sh --idle-power 3600`
+  samples Darwin rusage counters (`proc_pid_rusage`, `RUSAGE_INFO_V4`) for the
+  given number of seconds and asserts average CPU and wakeup rates. Default
+  budgets are `TINYBUDDY_RESIDENCY_IDLE_CPU_PERCENT` 3,
+  `TINYBUDDY_RESIDENCY_IDLE_INTERRUPT_WAKEUPS_PER_MINUTE` 240,
+  `TINYBUDDY_RESIDENCY_IDLE_IDLE_WAKEUPS_PER_MINUTE` 240, and
+  `TINYBUDDY_RESIDENCY_IDLE_SAMPLE_INTERVAL_SECONDS` 60. Treat these as a
+  per-machine regression guard to calibrate, not universal limits. The machine
+  must be idle during the run and the app must already be running.
+- **Verifier usage.** `script/verify_residency.sh` is read-only by default:
+
+  | Mode | Effect |
+  | --- | --- |
+  | `--status` | embedded plist, code signature, launchd job, residency record, today's committed snapshot, residency log |
+  | `--restart-check` | the only mode that terminates anything: `kill -9`s the supervised process and requires a supervised relaunch inside 60 s; refuses a bundle outside the install directory |
+  | `--watch-rollover` | samples across local midnight and requires the committed day identifier to advance without the revision regressing |
+  | `--idle-power N` | runs the one-hour (or `N`-second) power protocol above |
+  | `--dry-run` | prints effective configuration and budgets, then exits |
+  | `--help` | prints usage |
+  | `--app PATH` | bundle under test (default: the installed bundle) |
+  | `--verifier PATH` | shared snapshot verifier; without it (and without `TINYBUDDY_RELEASE_VERIFIER_BINARY`) `--status` builds `TinyBuddyReleaseVerifier` into the package scratch path |
+
+  Exit status: `0` all assertions passed, `1` an assertion failed, `2` usage
+  error. Exactly one mode is required. `--status` requires an installed,
+  launched app whose resident agent is registered (see the "Start at Login"
+  precondition above). No mode writes to the app group, the snapshot, the
+  residency record, launchd, or the installed bundle; the only artifact
+  `--status` may create is the shared snapshot verifier under the package
+  scratch path.
+
 ## Git Activity Refresh
 
 Authorize one or more repository parent directories from TinyBuddy's Settings window. TinyBuddy stores a read-only, app-scoped security-scoped bookmark for each directory and restores those grants after relaunches and upgrades. Each saved directory has its own availability status plus reauthorize and remove actions. A moved or stale bookmark is refreshed in place when macOS can resolve it; an unavailable, unmounted, revoked, or corrupt entry is paused without discarding activity from the other valid directories.
@@ -198,6 +255,7 @@ Use the smallest check that proves your change:
 - `./script/build_and_run.sh --verify` for app startup and widget/runtime consistency
 - `./script/build_and_run.sh release-verify` for installed signed app and widget registration
 - `./script/build_and_run.sh release-acceptance` for the terminal test, build, install, reinstall, and runtime release gate
+- `./script/verify_residency.sh --status` for installed residency, and `./script/verify_residency.sh --idle-power 3600` for the power protocol
 
 ## Development Notes
 
