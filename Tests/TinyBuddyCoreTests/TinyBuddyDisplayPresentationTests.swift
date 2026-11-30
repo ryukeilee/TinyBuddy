@@ -161,6 +161,9 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
             presentation(refreshStatus: status(outcome: .failed, diagnosticReason: .authorizationInvalid)),
             presentation(dataAvailability: .failed(.sandboxReadDenied)),
             presentation(dataAvailability: .stale),
+            // Stale with a retained snapshot: the numbers stay visible and
+            // travel with the cutoff they belong to.
+            presentation(activity: activity(focus: 3, completion: 4), dataAvailability: .stale),
             presentation(refreshStatus: status(outcome: .succeeded, authorizedRootCount: 1, repositoryCount: 0)),
             // Partial with complete data → shows real activity state
             presentation(
@@ -186,25 +189,27 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
                 value.accentRole.rawValue,
                 value.action?.rawValue ?? "-",
                 value.expression,
-                value.showsActivityMetrics ? "metrics" : "no-metrics"
+                value.showsActivityMetrics ? "metrics" : "no-metrics",
+                value.staleCutoffText ?? "-"
             ].joined(separator: "|")
         }.joined(separator: "\n")
 
         XCTAssertEqual(
             snapshot,
             """
-            loading|数据加载中|正在读取已授权仓库，完成后会自动同步所有入口。|arrow.triangle.2.circlepath|loading|-|…|no-metrics
-            authorizationRequired|从选择仓库目录开始|TinyBuddy 只读取你授权目录中的 Git 元数据。|folder.badge.plus|warning|chooseDirectories|•?•|no-metrics
-            authorizationInvalid|仓库目录授权已失效|目录可能已移动、移除或被撤销；重新授权后即可恢复。|lock.trianglebadge.exclamationmark|warning|reauthorize|•?•|no-metrics
-            readFailed|数据读取失败|当前继续保留上次可信结果；共享数据（App Group）的读取被系统拒绝。可重试读取；若持续失败，需重新安装带正确签名和共享授权的版本，或恢复访问授权。|lock.slash|error|rescan|×_×|no-metrics
-            stale|数据已过期|当前快照不属于今天，刷新完成前不会当作今日数据展示。|clock.badge.exclamationmark|warning|rescan|•_•|no-metrics
-            noRepositories|未发现 Git 仓库|已授权目录中没有可识别的 Git 仓库。|folder.badge.minus|warning|addDirectory|•ᴗ•|no-metrics
-            completedToday|今日完成|今天已经有完成记录，可以继续推进下一项。|checkmark.circle.fill|success|-|★ᴗ★|metrics
-            partial|数据部分可用|可用仓库已更新，异常仓库已安全跳过。|exclamationmark.circle|warning|rescan|•~•|no-metrics
-            noActivity|今日无活动|仓库读取正常，今天还没有提交、合并或专注记录。|moon.zzz|neutral|rescan|•ᴗ•|metrics
-            idle|待机|TinyBuddy 已准备好，随时可以进入今天的节奏。|circle.dotted|neutral|-|•ᴗ•|no-metrics
-            focusing|专注中|保持当前专注，今天的投入会持续累积。|scope|focus|-|–_–|metrics
-            completedToday|今日完成|今天已经有完成记录，可以继续推进下一项。|checkmark.circle.fill|success|-|★ᴗ★|metrics
+            loading|正在获取今日数据|正在读取已授权仓库，完成后会自动同步所有入口。|arrow.triangle.2.circlepath|loading|-|…|no-metrics|-
+            authorizationRequired|从选择仓库目录开始|TinyBuddy 只读取你授权目录中的 Git 元数据。|folder.badge.plus|warning|chooseDirectories|•?•|no-metrics|-
+            authorizationInvalid|仓库目录授权已失效|目录可能已移动、移除或被撤销；重新授权后即可恢复。|lock.trianglebadge.exclamationmark|warning|reauthorize|•?•|no-metrics|-
+            readFailed|数据读取失败|当前继续保留上次可信结果；共享数据（App Group）的读取被系统拒绝。可重试读取；若持续失败，需重新安装带正确签名和共享授权的版本，或恢复访问授权。|lock.slash|error|rescan|×_×|no-metrics|-
+            stale|数据已过期|当前快照不属于今天，刷新完成前不会当作今日数据展示。|clock.badge.exclamationmark|warning|rescan|•_•|no-metrics|-
+            stale|数据已过期|当前快照不属于今天；以下数字来自上次可信快照，刷新完成后会更新。|clock.badge.exclamationmark|warning|rescan|•_•|metrics|截至 07-18
+            noRepositories|未发现 Git 仓库|已授权目录中没有可识别的 Git 仓库。|folder.badge.minus|warning|addDirectory|•ᴗ•|no-metrics|-
+            completedToday|今日完成|今天已经有完成记录，可以继续推进下一项。|checkmark.circle.fill|success|-|★ᴗ★|metrics|-
+            partial|数据部分可用|可用仓库已更新，异常仓库已安全跳过。|exclamationmark.circle|warning|rescan|•~•|no-metrics|-
+            noActivity|今日无活动|仓库读取正常，今天还没有提交、合并或专注记录。|moon.zzz|neutral|rescan|•ᴗ•|metrics|-
+            idle|待机|TinyBuddy 已准备好，随时可以进入今天的节奏。|circle.dotted|neutral|-|•ᴗ•|no-metrics|-
+            focusing|专注中|保持当前专注，今天的投入会持续累积。|scope|focus|-|–_–|metrics|-
+            completedToday|今日完成|今天已经有完成记录，可以继续推进下一项。|checkmark.circle.fill|success|-|★ᴗ★|metrics|-
             """
         )
     }
@@ -564,12 +569,17 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
             dataAvailability: .stale
         )
         XCTAssertEqual(stale.state, .stale)
-        XCTAssertFalse(stale.showsActivityMetrics)
-        XCTAssertFalse(
+        // A retained focus-history slice is renderable data even when the Git
+        // fields are absent, so the stale presentation keeps its numbers and
+        // carries the cutoff those numbers belong to.
+        XCTAssertTrue(stale.showsActivityMetrics)
+        XCTAssertEqual(stale.staleCutoffText, "截至 07-18")
+        XCTAssertEqual(
             TinyBuddyDisplayLayout(
                 presentation: stale,
                 environment: TinyBuddyDisplayEnvironment(size: .expanded)
-            ).showsMetrics
+            ).showsMetrics,
+            true
         )
     }
 
@@ -648,7 +658,9 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
             dataAvailability: .stale
         )
 
-        XCTAssertFalse(staleValue.showsActivityMetrics)
+        // Retained numbers stay visible while the state stays `.stale`.
+        XCTAssertTrue(staleValue.showsActivityMetrics)
+        XCTAssertEqual(staleValue.staleCutoffText, "截至 07-18")
 
         for size in [TinyBuddyDisplayLayoutSize.compact, .expanded] {
             let activityStandard = TinyBuddyDisplayLayout(
@@ -677,7 +689,10 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
                 presentation: staleValue,
                 environment: TinyBuddyDisplayEnvironment(size: size)
             )
-            XCTAssertFalse(staleStandard.showsMetrics)
+            // Retained numbers plus the cutoff badge, and the honest message
+            // that says they are not today's.
+            XCTAssertTrue(staleStandard.showsMetrics)
+            XCTAssertTrue(staleStandard.showsRetainedDataBadge)
             XCTAssertTrue(staleStandard.showsMessage)
             XCTAssertFalse(staleStandard.showsProject)
             XCTAssertFalse(staleStandard.showsDataDate)
@@ -695,6 +710,12 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
                 XCTAssertFalse(accessibility.showsMetrics)
                 XCTAssertFalse(accessibility.showsProject)
                 XCTAssertFalse(accessibility.showsDataDate)
+                // The cutoff is semantic, so it survives the accessibility
+                // text scale where the badge's visual siblings are hidden.
+                XCTAssertEqual(
+                    accessibility.showsRetainedDataBadge,
+                    value.staleCutoffText != nil
+                )
                 XCTAssertEqual(accessibility.titleLineLimit, 2)
                 XCTAssertEqual(accessibility.messageLineLimit, 1)
             }
@@ -728,7 +749,6 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
                     diagnosticReason: .authorizationInvalid
                 )
             ),
-            presentation(activity: activity, dataAvailability: .stale),
             presentation(activity: activity, dataAvailability: .loading)
         ]
 
@@ -1034,8 +1054,11 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         XCTAssertFalse(value.message.contains("读取失败"))
         XCTAssertEqual(value.action, .rescan)
         XCTAssertEqual(value.accentRole, .warning)
-        // Stale data is never presented as today's numbers.
-        XCTAssertFalse(value.showsActivityMetrics)
+        // The retained snapshot's numbers stay visible, with the cutoff they
+        // belong to, but the state itself never becomes today's activity state.
+        XCTAssertTrue(value.showsActivityMetrics)
+        XCTAssertEqual(value.staleCutoffText, "截至 07-18")
+        XCTAssertFalse(value.state.isActivityState)
         XCTAssertNil(value.readFailureReason)
 
         let notice = value.refreshNotice
@@ -1060,7 +1083,7 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
 
         XCTAssertEqual(value.state, .loading)
         XCTAssertNotEqual(value.state, .readFailed)
-        XCTAssertEqual(value.title, "数据加载中")
+        XCTAssertEqual(value.title, "正在获取今日数据")
         XCTAssertFalse(value.message.contains("读取失败"))
         XCTAssertFalse(value.showsActivityMetrics)
         XCTAssertNil(value.readFailureReason)
@@ -1349,7 +1372,191 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
                        "Loading data takes priority over partial")
     }
 
+    // MARK: - Retained `.stale` rendering (G4)
+
+    func testStaleRendersRetainedNumbersWithACutoffFromTheSnapshotDay() {
+        let stale = presentation(
+            activity: activity(focus: 3, completion: 4, project: "TinyBuddy"),
+            dataAvailability: .stale
+        )
+
+        // State classification and priority are unchanged: retained numbers are
+        // never promoted to the current activity state.
+        XCTAssertEqual(stale.state, .stale)
+        XCTAssertEqual(stale.state.priority, 80)
+        XCTAssertFalse(stale.state.isActivityState)
+        XCTAssertEqual(stale.title, "数据已过期")
+        XCTAssertEqual(stale.action, .rescan)
+
+        // The retained snapshot's own numbers stay renderable...
+        XCTAssertTrue(stale.showsActivityMetrics)
+        XCTAssertEqual(stale.focusCount, 3)
+        XCTAssertEqual(stale.completionCount, 4)
+        XCTAssertEqual(stale.focusCountText, "3")
+        XCTAssertEqual(stale.completionCountText, "4")
+        XCTAssertEqual(stale.dataDateText, "数据日期 07-18")
+
+        // ...and always travel with the cutoff they belong to. Without a
+        // same-day write instant only the snapshot's own day is known.
+        XCTAssertEqual(stale.staleCutoffText, "截至 07-18")
+        XCTAssertTrue(
+            stale.message.hasPrefix("当前快照不属于今天"),
+            "the title and message must stay honest about the data age"
+        )
+        XCTAssertTrue(stale.message.contains("上次可信快照"), stale.message)
+
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            let layout = TinyBuddyDisplayLayout(
+                presentation: stale,
+                environment: TinyBuddyDisplayEnvironment(size: size)
+            )
+            XCTAssertTrue(layout.showsRetainedDataBadge, size.rawValue)
+            XCTAssertTrue(layout.showsMetrics, size.rawValue)
+        }
+    }
+
+    func testStaleCutoffAppearsOnlyForANeutralSnapshotDay() {
+        // A stale presentation without any retained data keeps the old copy and
+        // shows no numbers, so there is nothing to date-stamp.
+        let empty = presentation(dataAvailability: .stale)
+        XCTAssertEqual(empty.state, .stale)
+        XCTAssertFalse(empty.showsActivityMetrics)
+        XCTAssertNil(empty.staleCutoffText)
+        XCTAssertTrue(empty.message.hasPrefix("当前快照不属于今天"), empty.message)
+        XCTAssertFalse(TinyBuddyDisplayLayout(
+            presentation: empty,
+            environment: TinyBuddyDisplayEnvironment(size: .expanded)
+        ).showsRetainedDataBadge)
+
+        // An unparseable snapshot day would leave retained numbers unlabelled,
+        // so those numbers stay hidden instead.
+        let unknownDay = TinyBuddyDisplayPresentation(
+            snapshot: TinyBuddySnapshot(
+                status: .idle,
+                stats: DailyStats(dayIdentifier: "not-a-day", focusCount: 0, completionCount: 0)
+            ),
+            activitySnapshot: activity(focus: 3, completion: 4),
+            dataAvailability: .stale,
+            locale: Locale(identifier: "zh_CN"),
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertEqual(unknownDay.state, .stale)
+        XCTAssertFalse(unknownDay.showsActivityMetrics)
+        XCTAssertNil(unknownDay.staleCutoffText)
+    }
+
+    func testStaleCutoffAddsTheWriteTimeOnlyWhenItBelongsToTheSnapshotDay() {
+        let sameDayWrite = date(2026, 7, 18, 8, 5)
+        let nextDayWrite = date(2026, 7, 19, 9, 30)
+
+        let sameDay = presentation(
+            activity: activity(focus: 3, completion: 4),
+            dataAvailability: .stale,
+            retainedDataWrittenAt: sameDayWrite
+        )
+        XCTAssertEqual(sameDay.staleCutoffText, "截至 07-18 08:05")
+
+        // A write instant from another local day belongs to different data, so
+        // it is never attached to this snapshot.
+        let crossDay = presentation(
+            activity: activity(focus: 3, completion: 4),
+            dataAvailability: .stale,
+            retainedDataWrittenAt: nextDayWrite
+        )
+        XCTAssertEqual(crossDay.staleCutoffText, "截至 07-18")
+
+        // The current time is never used: a stale snapshot is not today's, and
+        // stamping it with `now` would misdate it.
+        let stampedWithNow = presentation(
+            activity: activity(focus: 3, completion: 4),
+            dataAvailability: .stale,
+            retainedDataWrittenAt: Date()
+        )
+        XCTAssertEqual(stampedWithNow.staleCutoffText, "截至 07-18")
+        XCTAssertFalse(stampedWithNow.staleCutoffText?.contains(":") == true)
+
+        // A same-day refresh status supplies the same write instant without any
+        // extra plumbing, and its local day is judged in the presentation zone.
+        let sameDayStatus = presentation(
+            activity: activity(focus: 3, completion: 4),
+            refreshStatus: status(outcome: .succeeded, repositoryCount: 1, refreshedAt: sameDayWrite),
+            dataAvailability: .stale
+        )
+        XCTAssertEqual(sameDayStatus.staleCutoffText, "截至 07-18 08:05")
+
+        let crossDayStatus = presentation(
+            activity: activity(focus: 3, completion: 4),
+            refreshStatus: status(outcome: .succeeded, repositoryCount: 1, refreshedAt: nextDayWrite),
+            dataAvailability: .stale
+        )
+        XCTAssertEqual(crossDayStatus.staleCutoffText, "截至 07-18")
+
+        // The cutoff is a data property, not a transition trigger: the same
+        // snapshot keeps one transition identity no matter which write instant
+        // it reports.
+        XCTAssertEqual(sameDay.staleCutoffText, sameDayStatus.staleCutoffText)
+        XCTAssertEqual(sameDay.transitionIdentity, crossDay.transitionIdentity)
+    }
+
+    func testOnlyStaleCarriesARetainedCutoffAndLoadingFetchesWithoutNumbers() {
+        let values: [TinyBuddyDisplayPresentation] = [
+            presentation(dataAvailability: .loading),
+            presentation(dataAvailability: .failed(.appGroupUnavailable), onboardingCompleted: false),
+            presentation(refreshStatus: status(outcome: .failed, diagnosticReason: .authorizationInvalid)),
+            presentation(dataAvailability: .failed(.sandboxReadDenied)),
+            presentation(activity: activity(focus: 3, completion: 4), dataAvailability: .stale),
+            presentation(refreshStatus: status(outcome: .succeeded, authorizedRootCount: 1, repositoryCount: 0)),
+            presentation(activity: activity(focus: 0, completion: 0)),
+            presentation(activity: activity(focus: 1, completion: 0)),
+            presentation(activity: activity(focus: 1, completion: 1))
+        ]
+
+        for value in values {
+            XCTAssertEqual(
+                value.staleCutoffText != nil,
+                value.state == .stale && value.showsActivityMetrics,
+                "\(value.state.rawValue): a stale cutoff exists exactly when retained numbers render"
+            )
+        }
+
+        // `.loading` describes what it is doing, keeps no numbers, and never
+        // borrows the retained cutoff.
+        let loading = presentation(activity: activity(focus: 3, completion: 4), dataAvailability: .loading)
+        XCTAssertEqual(loading.state, .loading)
+        XCTAssertEqual(loading.title, "正在获取今日数据")
+        XCTAssertFalse(loading.showsActivityMetrics)
+        XCTAssertNil(loading.staleCutoffText)
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            let layout = TinyBuddyDisplayLayout(
+                presentation: loading,
+                environment: TinyBuddyDisplayEnvironment(size: size)
+            )
+            XCTAssertFalse(layout.showsMetrics, size.rawValue)
+            XCTAssertFalse(layout.showsRetainedDataBadge, size.rawValue)
+        }
+    }
+
     // MARK: - Private helpers
+
+    private func date(
+        _ year: Int,
+        _ month: Int,
+        _ day: Int,
+        _ hour: Int,
+        _ minute: Int
+    ) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = shanghaiTimeZone
+        return calendar.date(
+            from: DateComponents(
+                year: year,
+                month: month,
+                day: day,
+                hour: hour,
+                minute: minute
+            )
+        )!
+    }
 
     private func presentation(
         activity: GitTodayActivitySnapshot = GitTodayActivitySnapshot(
@@ -1363,7 +1570,8 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
         isRefreshing: Bool = false,
         onboardingCompleted: Bool = true,
         locale: Locale = Locale(identifier: "zh_CN"),
-        timeZone: TimeZone? = nil
+        timeZone: TimeZone? = nil,
+        retainedDataWrittenAt: Date? = nil
     ) -> TinyBuddyDisplayPresentation {
         TinyBuddyDisplayPresentation(
             snapshot: TinyBuddySnapshot(
@@ -1377,7 +1585,8 @@ final class TinyBuddyDisplayPresentationTests: XCTestCase {
             isRefreshing: isRefreshing,
             onboardingCompleted: onboardingCompleted,
             locale: locale,
-            timeZone: timeZone ?? shanghaiTimeZone
+            timeZone: timeZone ?? shanghaiTimeZone,
+            retainedDataWrittenAt: retainedDataWrittenAt
         )
     }
 
