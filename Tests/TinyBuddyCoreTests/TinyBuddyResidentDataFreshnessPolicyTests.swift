@@ -1,0 +1,389 @@
+import Foundation
+import XCTest
+@testable import TinyBuddyCore
+
+final class TinyBuddyResidentDataFreshnessPolicyTests: XCTestCase {
+    private let day = "2026-05-12"
+    private let otherDay = "2026-05-11"
+
+    /// Fixed clock: 2026-05-12 09:00:00 UTC.
+    private var now: Date {
+        Date(timeIntervalSince1970: 1_778_576_400)
+    }
+
+    private func input(
+        lastSuccessfulRefreshAt: Date? = nil,
+        throttle: TimeInterval = 5 * 60,
+        committedDayIdentifier: String? = nil,
+        committedRevision: Int? = 7,
+        lastBoundaryCheckAt: Date? = nil,
+        dayIdentifier: String? = nil
+    ) -> TinyBuddyResidentDataFreshnessInput {
+        TinyBuddyResidentDataFreshnessInput(
+            now: now,
+            dayIdentifier: dayIdentifier ?? day,
+            lastSuccessfulRefreshAt: lastSuccessfulRefreshAt,
+            currentThrottleInterval: throttle,
+            committedDayIdentifier: committedDayIdentifier,
+            committedRevision: committedRevision,
+            lastBoundaryCheckAt: lastBoundaryCheckAt
+        )
+    }
+
+    // MARK: - State
+
+    func testCurrentSnapshotInsideBudgetIsHealthy() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-4 * 60),
+                committedDayIdentifier: day,
+                lastBoundaryCheckAt: now.addingTimeInterval(-30)
+            )
+        )
+
+        XCTAssertEqual(assessment.state, .healthy)
+        XCTAssertTrue(assessment.isFresh)
+        XCTAssertEqual(assessment.refresh, .none)
+        XCTAssertTrue(assessment.hasCurrentDaySnapshot)
+        XCTAssertEqual(assessment.freshnessBudget, 10 * 60)
+    }
+
+    func testExactlyAtBudgetIsStillHealthy() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-10 * 60),
+                committedDayIdentifier: day,
+                lastBoundaryCheckAt: now
+            )
+        )
+
+        // Still inside the tolerated budget, so the verdict stays healthy; the
+        // missed throttle slot still asks the boundary/wake path for one
+        // compensating refresh, which is the cheapest way back to a real slot.
+        XCTAssertEqual(assessment.state, .healthy)
+        XCTAssertEqual(assessment.refresh, .force(.missedSchedule))
+    }
+
+    func testRefreshOlderThanTwiceTheThrottleIsDegraded() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-(2 * 60 * 60) - 1),
+                throttle: 60 * 60,
+                committedDayIdentifier: day
+            )
+        )
+
+        XCTAssertEqual(assessment.state, .degraded)
+        XCTAssertEqual(assessment.refresh, .force(.staleBeyondBudget))
+    }
+
+    func testMaximumThrottleKeepsTheBudgetAtTwoHours() {
+        // The budget scales with the throttle but never past two maximum
+        // intervals, so residency cannot stretch the freshness window.
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.freshnessBudget(forThrottle: 60 * 60),
+            2 * 60 * 60
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.freshnessBudget(forThrottle: 24 * 60 * 60),
+            2 * 60 * 60
+        )
+        XCTAssertEqual(TinyBuddyResidentDataFreshnessPolicy.maximumThrottleInterval, 60 * 60)
+    }
+
+    func testMissingTodaySnapshotIsBlockedEvenWithAFreshRefresh() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-10),
+                committedDayIdentifier: otherDay
+            )
+        )
+
+        XCTAssertEqual(assessment.state, .blocked)
+        XCTAssertFalse(assessment.hasCurrentDaySnapshot)
+        XCTAssertEqual(assessment.refresh, .force(.dayRollover))
+    }
+
+    func testNoCommittedSnapshotAtAllIsBlocked() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(lastSuccessfulRefreshAt: now.addingTimeInterval(-10), committedDayIdentifier: nil)
+        )
+
+        XCTAssertEqual(assessment.state, .blocked)
+        XCTAssertEqual(assessment.refresh, .force(.dayRollover))
+    }
+
+    func testCommittedSnapshotWithoutASuccessfulRefreshIsDegraded() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(lastSuccessfulRefreshAt: nil, committedDayIdentifier: day)
+        )
+
+        XCTAssertEqual(assessment.state, .degraded)
+        XCTAssertEqual(assessment.refresh, .force(.missingSuccessfulRefresh))
+    }
+
+    func testFutureRefreshTimestampIsNotTreatedAsFresh() {
+        // A clock jump must not turn into "refreshed in the future", which
+        // would otherwise keep the source healthy forever.
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(30 * 60),
+                committedDayIdentifier: day
+            )
+        )
+
+        XCTAssertEqual(assessment.state, .degraded)
+    }
+
+    func testInvalidDayIdentifierYieldsUnknownInsteadOfGuessing() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-10),
+                committedDayIdentifier: day,
+                dayIdentifier: "not-a-day"
+            )
+        )
+
+        XCTAssertEqual(assessment.state, .unknown)
+        XCTAssertEqual(assessment.refresh, .none)
+        XCTAssertFalse(assessment.boundaryCheckIsDue)
+    }
+
+    // MARK: - Refresh decision
+
+    func testMissedSlotWithinBudgetStillForcesOneCompensatingRefresh() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-7 * 60),
+                throttle: 5 * 60,
+                committedDayIdentifier: day
+            )
+        )
+
+        XCTAssertEqual(assessment.state, .healthy)
+        XCTAssertEqual(assessment.refresh, .force(.missedSchedule))
+    }
+
+    func testNonPositiveThrottleDoesNotDisableThePolicy() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-5),
+                throttle: 0,
+                committedDayIdentifier: day
+            )
+        )
+
+        XCTAssertEqual(assessment.freshnessBudget, 2)
+        XCTAssertEqual(assessment.state, .degraded)
+    }
+
+    // MARK: - Boundary checkpoint
+
+    func testBoundaryCheckIsDueWithoutACommittedTodaySnapshot() {
+        XCTAssertTrue(
+            TinyBuddyResidentDataFreshnessPolicy.boundaryCheckIsDue(
+                lastBoundaryCheckAt: now.addingTimeInterval(-1),
+                now: now,
+                currentThrottleInterval: 5 * 60,
+                hasCurrentDaySnapshot: false
+            )
+        )
+    }
+
+    func testBoundaryCheckIsDueOncePerThrottleSlot() {
+        XCTAssertFalse(
+            TinyBuddyResidentDataFreshnessPolicy.boundaryCheckIsDue(
+                lastBoundaryCheckAt: now.addingTimeInterval(-(5 * 60) + 1),
+                now: now,
+                currentThrottleInterval: 5 * 60,
+                hasCurrentDaySnapshot: true
+            )
+        )
+        XCTAssertTrue(
+            TinyBuddyResidentDataFreshnessPolicy.boundaryCheckIsDue(
+                lastBoundaryCheckAt: now.addingTimeInterval(-5 * 60),
+                now: now,
+                currentThrottleInterval: 5 * 60,
+                hasCurrentDaySnapshot: true
+            )
+        )
+        XCTAssertTrue(
+            TinyBuddyResidentDataFreshnessPolicy.boundaryCheckIsDue(
+                lastBoundaryCheckAt: nil,
+                now: now,
+                currentThrottleInterval: 5 * 60,
+                hasCurrentDaySnapshot: true
+            )
+        )
+    }
+
+    func testBoundaryCheckTimestampInTheFutureIsTreatedAsOverdue() {
+        XCTAssertTrue(
+            TinyBuddyResidentDataFreshnessPolicy.boundaryCheckIsDue(
+                lastBoundaryCheckAt: now.addingTimeInterval(60 * 60),
+                now: now,
+                currentThrottleInterval: 60 * 60,
+                hasCurrentDaySnapshot: true
+            )
+        )
+    }
+
+    // MARK: - Wake conformance
+
+    func testWakeConformanceRequiresTodayInsideThirtySeconds() {
+        let wakeAt = now
+
+        XCTAssertTrue(
+            TinyBuddyResidentDataFreshnessPolicy.meetsWakeConformance(
+                dayIdentifier: day,
+                checkedDayIdentifier: day,
+                wakeAt: wakeAt,
+                checkedAt: wakeAt.addingTimeInterval(30)
+            )
+        )
+        XCTAssertFalse(
+            TinyBuddyResidentDataFreshnessPolicy.meetsWakeConformance(
+                dayIdentifier: day,
+                checkedDayIdentifier: day,
+                wakeAt: wakeAt,
+                checkedAt: wakeAt.addingTimeInterval(31)
+            )
+        )
+        XCTAssertFalse(
+            TinyBuddyResidentDataFreshnessPolicy.meetsWakeConformance(
+                dayIdentifier: day,
+                checkedDayIdentifier: otherDay,
+                wakeAt: wakeAt,
+                checkedAt: wakeAt.addingTimeInterval(5)
+            )
+        )
+        XCTAssertFalse(
+            TinyBuddyResidentDataFreshnessPolicy.meetsWakeConformance(
+                dayIdentifier: day,
+                checkedDayIdentifier: nil,
+                wakeAt: wakeAt,
+                checkedAt: wakeAt.addingTimeInterval(5)
+            )
+        )
+        XCTAssertFalse(
+            TinyBuddyResidentDataFreshnessPolicy.meetsWakeConformance(
+                dayIdentifier: day,
+                checkedDayIdentifier: day,
+                wakeAt: wakeAt,
+                checkedAt: wakeAt.addingTimeInterval(-1)
+            )
+        )
+    }
+
+    func testWakeConformanceWindowIsThirtySeconds() {
+        XCTAssertEqual(TinyBuddyResidentDataFreshnessPolicy.wakeConformanceWindow, 30)
+    }
+
+    // MARK: - Residency mapping
+
+    func testResidencyMappingKeepsTerminalLatches() {
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.residencyState(
+                for: .healthy,
+                preserving: .blocked
+            ),
+            .blocked
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.residencyState(
+                for: .healthy,
+                preserving: .stoppedByUser
+            ),
+            .stoppedByUser
+        )
+    }
+
+    func testFreshnessBlockedNeverReusesTheResidencyBlockedLatch() {
+        // The residency `.blocked` state is the crash-loop guard's latch. A
+        // transient missing snapshot must not freeze the record in it.
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.residencyState(
+                for: .blocked,
+                preserving: .healthy
+            ),
+            .degraded
+        )
+    }
+
+    func testResidencyMappingCarriesTheVerdictForward() {
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.residencyState(for: .healthy, preserving: .degraded),
+            .healthy
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.residencyState(for: .degraded, preserving: .healthy),
+            .degraded
+        )
+        XCTAssertEqual(
+            TinyBuddyResidentDataFreshnessPolicy.residencyState(for: .unknown, preserving: .healthy),
+            .unknown
+        )
+    }
+
+    // MARK: - Diagnostics
+
+    func testSanitizedDiagnosticLineIsStableAndPathFree() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-90),
+                committedDayIdentifier: day,
+                committedRevision: 12
+            )
+        )
+
+        XCTAssertEqual(
+            assessment.sanitizedDiagnosticLine,
+            "freshness=healthy daySnapshot=committed age=90 budget=600 revision=12 refresh=none"
+        )
+        XCTAssertFalse(assessment.sanitizedDiagnosticLine.contains("/"))
+    }
+
+    func testDiagnosticSummaryNamesTheFreshnessAndResidencySignals() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-20 * 60),
+                throttle: 5 * 60,
+                committedDayIdentifier: otherDay,
+                committedRevision: 4
+            )
+        )
+        let residency = TinyBuddyResidencyRecord(
+            launchedAt: now.addingTimeInterval(-3600),
+            agentRegistration: .enabled,
+            dataSourceState: .degraded
+        )
+
+        let summary = TinyBuddyResidentDataFreshnessPolicy.diagnosticSummary(
+            for: assessment,
+            residency: residency
+        )
+
+        XCTAssertTrue(summary.contains("数据源 阻断"))
+        XCTAssertTrue(summary.contains("今日快照缺失"))
+        XCTAssertTrue(summary.contains("边界补刷 dayRollover"))
+        XCTAssertTrue(summary.contains("常驻 enabled"))
+    }
+
+    func testDiagnosticSummaryUsesHourGranularityForLongAges() {
+        let assessment = TinyBuddyResidentDataFreshnessPolicy.evaluate(
+            input(
+                lastSuccessfulRefreshAt: now.addingTimeInterval(-3 * 60 * 60),
+                throttle: 60 * 60,
+                committedDayIdentifier: day
+            )
+        )
+
+        let summary = TinyBuddyResidentDataFreshnessPolicy.diagnosticSummary(
+            for: assessment,
+            residency: nil
+        )
+
+        XCTAssertTrue(summary.contains("今日快照已提交 rev 7"))
+        XCTAssertTrue(summary.contains("最后成功刷新 3 小时前"))
+    }
+}
