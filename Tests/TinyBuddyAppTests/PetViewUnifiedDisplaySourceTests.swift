@@ -79,6 +79,39 @@ final class PetViewUnifiedDisplaySourceTests: XCTestCase {
 """))
     }
 
+    /// The HUD's only rendering decision for metric numbers is the shared
+    /// `displayLayout.showsMetrics`, which the shared layout keeps false for
+    /// `.stale` because the HUD's focus value is partly derived from the
+    /// current clock. The HUD therefore renders no retained stale numbers and
+    /// needs no HUD-local stale branch; its date line still comes from the
+    /// shared presentation under `layout.showsDataDate`. A HUD retained-data
+    /// badge is out of scope and does not exist.
+    func testHUDGatesRetainedStaleNumbersOnSharedLayoutWithoutStaleSpecialCase() throws {
+        let source = try petViewSource()
+
+        XCTAssertTrue(source.contains("if displayLayout.showsMetrics {"))
+        XCTAssertTrue(source.contains("value: presentation.completionCountText"))
+        XCTAssertTrue(
+            source.contains(#"parts.append("完成：\(presentation.completionCountText)")"#)
+        )
+        XCTAssertTrue(source.contains("if layout.showsDataDate,"))
+        XCTAssertTrue(
+            source.contains("let dataDateText = presentation.dataDateText")
+        )
+        XCTAssertTrue(
+            source.contains(#".accessibilityLabel("数据日期：\(dataDateText)")"#)
+        )
+
+        // No HUD-local stale branch may add or suppress numbers behind the
+        // shared layout's decision. This covers both a `case .stale` switch arm
+        // and a `state == .stale` guard.
+        XCTAssertFalse(source.contains(".stale"))
+        // The HUD renders neither a retained-stat cutoff nor a badge of its
+        // own: those stay on the Widget surfaces, where the numbers render.
+        XCTAssertFalse(source.contains("staleCutoffText"))
+        XCTAssertFalse(source.contains("showsRetainedDataBadge"))
+    }
+
     private func petViewSource() throws -> String {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

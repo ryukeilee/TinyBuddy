@@ -490,7 +490,38 @@ struct TinyBuddyWidgetView: View {
     /// Today's primary metric is elapsed time from the same authoritative
     /// publication as the App. Git focus-block counts never substitute for it.
     private var focusMetricDuration: TimeInterval? {
-        visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)
+        if presentation.state == .stale {
+            // A `.stale` panel renders the retained snapshot's completion
+            // count, so it keeps that same snapshot's retained day focus total
+            // rather than pairing a real number with `未知`. The retained total
+            // is the publication's *stored* value, not its live projection:
+            // `currentDayDuration(at:)` adds `now - capturedAt` while the
+            // retained publication's anchor was still running, and a retained
+            // snapshot's anchor can stay running when the App was killed
+            // mid-session. Projecting it would let the wall clock advance — and
+            // never bound — a number that belongs to a frozen moment. The
+            // live-focus summaries stay hidden for this state for the same
+            // reason: the stored total may be reported, a claim about the
+            // current session or week may not.
+            return entry.focusHistoryPublication?.snapshot.recentDays.last?.focusDuration
+        }
+        return visibleFocusHistoryPublication?.currentDayDuration(at: entry.date)
+    }
+
+    /// The cutoff a `.stale` panel's retained numbers belong to, for example
+    /// `截至 07-18 08:05`. The text comes only from the shared presentation, so
+    /// it is always derived from the retained snapshot's own day and write
+    /// instant — never from `entry.date`, the clock, or a locally formatted
+    /// timestamp. The presentation decides presence; the layout repeats that
+    /// decision so every size and text scale renders it with the numbers.
+    @ViewBuilder
+    private var retainedDataBadge: some View {
+        if layout.showsRetainedDataBadge, let staleCutoffText = presentation.staleCutoffText {
+            Text(staleCutoffText)
+                .font(.caption2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
     }
 
     private var focusMetricText: String {
@@ -613,6 +644,8 @@ struct TinyBuddyWidgetView: View {
                     simplifiedMetric(title: "今日完成", value: presentation.completionCountText)
                 }
             }
+
+            retainedDataBadge
         }
         .foregroundStyle(.primary)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -654,6 +687,8 @@ struct TinyBuddyWidgetView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+
+                retainedDataBadge
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -685,13 +720,25 @@ struct TinyBuddyWidgetView: View {
     private var widgetAccessibilityLabel: String {
         var parts = ["TinyBuddy"]
         parts.append(presentation.statusTitle)
-        if focusMetricIsKnown {
-            parts.append("今日专注 \(focusMetricText)")
-        } else if !focusMetricIsKnown {
-            parts.append("今日专注未知")
+        // The cutoff scopes the retained numbers, so it is read ahead of them:
+        // VoiceOver must never announce retained metrics without the moment
+        // they belong to.
+        if let staleCutoffText = presentation.staleCutoffText {
+            parts.append(staleCutoffText)
         }
-        if presentation.completionCount > 0 {
-            parts.append("今日完成 \(presentation.completionCountText)")
+        // The metric parts follow the same exposure gate as the view: a reader
+        // must never be read numbers the panel does not show. That also means a
+        // `.stale` snapshot without a cutoff announces no retained numbers at
+        // all, because no surface exposes them next to it.
+        if presentation.showsActivityMetrics || presentation.showsRetainedActivityMetrics {
+            if focusMetricIsKnown {
+                parts.append("今日专注 \(focusMetricText)")
+            } else if !focusMetricIsKnown {
+                parts.append("今日专注未知")
+            }
+            if presentation.completionCount > 0 {
+                parts.append("今日完成 \(presentation.completionCountText)")
+            }
         }
         if let project = presentation.recentProjectName {
             parts.append("最近项目 \(project)")
@@ -722,6 +769,9 @@ struct TinyBuddyWidgetView: View {
                 metrics
             }
 
+            retainedDataBadge
+                .foregroundStyle(secondaryText)
+
             if layout.showsDataDate, let dataDateText = presentation.dataDateText {
                 Text(dataDateText)
                     .font(.caption2)
@@ -747,6 +797,9 @@ struct TinyBuddyWidgetView: View {
                 if layout.showsMetrics {
                     metrics
                 }
+
+                retainedDataBadge
+                    .foregroundStyle(secondaryText)
 
                 if layout.showsProject || layout.showsDataDate {
                     HStack(spacing: 8) {
@@ -893,6 +946,9 @@ struct TinyBuddyWidgetView: View {
         }
         if let date = presentation.dataDateText {
             parts.append("\(date)")
+        }
+        if let staleCutoffText = presentation.staleCutoffText {
+            parts.append(staleCutoffText)
         }
         return parts.joined(separator: "，")
     }

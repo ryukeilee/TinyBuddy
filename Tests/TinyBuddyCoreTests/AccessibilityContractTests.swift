@@ -22,7 +22,7 @@ final class AccessibilityContractTests: XCTestCase {
             (
                 "loading",
                 presentation(dataAvailability: .loading),
-                "数据加载中", "正在读取"
+                "正在获取今日数据", "正在读取"
             ),
             (
                 "authorizationRequired",
@@ -224,6 +224,91 @@ final class AccessibilityContractTests: XCTestCase {
         }
     }
 
+    // MARK: - Retained `.stale` cutoff accessibility
+
+    /// A stale presentation renders retained numbers, so VoiceOver must never
+    /// read those numbers alone: the cutoff they belong to is part of the same
+    /// accessible description.
+    func testStaleRetainedNumbersCarryANonEmptyCutoffForVoiceOver() {
+        let writtenAt = shanghaiDate(2026, 7, 20, 8, 5)
+        let cases: [(String, TinyBuddyDisplayPresentation, String)] = [
+            (
+                "day only",
+                presentation(activity: activity(focus: 3, completion: 4), dataAvailability: .stale),
+                "截至 07-20"
+            ),
+            (
+                "same-day write instant",
+                presentation(
+                    activity: activity(focus: 3, completion: 4),
+                    dataAvailability: .stale,
+                    retainedDataWrittenAt: writtenAt
+                ),
+                "截至 07-20 08:05"
+            ),
+            (
+                "focus-history only",
+                presentation(
+                    activity: activity(focus: nil, completion: nil),
+                    focusHistoryPublication: pausedPublication(),
+                    dataAvailability: .stale
+                ),
+                "截至 07-20"
+            )
+        ]
+
+        for (name, value, expectedCutoff) in cases {
+            XCTAssertEqual(value.state, .stale, name)
+            // Retained numbers are exposed through their own flag; the activity
+            // flag keeps describing today's state and stays false here.
+            XCTAssertTrue(value.showsRetainedActivityMetrics, name)
+            XCTAssertFalse(value.showsActivityMetrics, name)
+            let cutoff = value.staleCutoffText
+            XCTAssertEqual(cutoff, expectedCutoff, name)
+            XCTAssertFalse(cutoff?.isEmpty ?? true, "\(name): the cutoff must not be empty")
+            XCTAssertTrue(cutoff?.hasPrefix("截至") == true, name)
+            // The single accessible description a reader gets is composed of
+            // the honest title plus this cutoff; both must be present.
+            XCTAssertTrue(value.statusTitle.hasPrefix("数据已过期"), name)
+            XCTAssertFalse(
+                value.message.isEmpty,
+                "\(name): the honest message must stay part of the description"
+            )
+        }
+
+        // The badge follows the retained numbers rather than appearing on its
+        // own: on the Widget sizes at the standard text scale both are present,
+        // and wherever the layout hides the numbers (the HUD, or the Widget's
+        // accessibility text scale) the badge is hidden with them, so no
+        // surface ever shows a cutoff with no numbers or numbers with no cutoff.
+        let stale = presentation(
+            activity: activity(focus: 3, completion: 4),
+            dataAvailability: .stale
+        )
+        for size in TinyBuddyDisplayLayoutSize.allCases {
+            for textScale in TinyBuddyDisplayTextScale.allCases {
+                let layout = TinyBuddyDisplayLayout(
+                    presentation: stale,
+                    environment: TinyBuddyDisplayEnvironment(size: size, textScale: textScale)
+                )
+                let context = "\(size.rawValue)/\(textScale.rawValue)"
+                XCTAssertEqual(layout.showsRetainedDataBadge, layout.showsMetrics, context)
+                XCTAssertEqual(
+                    layout.showsMetrics,
+                    size != .standard && textScale == .standard,
+                    context
+                )
+            }
+        }
+
+        // `.loading` keeps no numbers, so it carries no cutoff and its copy
+        // says what is being fetched.
+        let loading = presentation(activity: activity(focus: 3, completion: 4), dataAvailability: .loading)
+        XCTAssertEqual(loading.title, "正在获取今日数据")
+        XCTAssertFalse(loading.showsActivityMetrics)
+        XCTAssertNil(loading.staleCutoffText)
+    }
+
     // MARK: - PetStatus Accessibility
 
     func testPetStatusAccessibilityLabels() {
@@ -360,7 +445,8 @@ final class AccessibilityContractTests: XCTestCase {
         isRefreshing: Bool = false,
         onboardingCompleted: Bool = true,
         locale: Locale = Locale(identifier: "zh_CN"),
-        timeZone: TimeZone? = nil
+        timeZone: TimeZone? = nil,
+        retainedDataWrittenAt: Date? = nil
     ) -> TinyBuddyDisplayPresentation {
         TinyBuddyDisplayPresentation(
             snapshot: TinyBuddySnapshot(
@@ -374,8 +460,29 @@ final class AccessibilityContractTests: XCTestCase {
             isRefreshing: isRefreshing,
             onboardingCompleted: onboardingCompleted,
             locale: locale,
-            timeZone: timeZone ?? shanghaiTimeZone
+            timeZone: timeZone ?? shanghaiTimeZone,
+            retainedDataWrittenAt: retainedDataWrittenAt
         )
+    }
+
+    private func shanghaiDate(
+        _ year: Int,
+        _ month: Int,
+        _ day: Int,
+        _ hour: Int,
+        _ minute: Int
+    ) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = shanghaiTimeZone
+        return calendar.date(
+            from: DateComponents(
+                year: year,
+                month: month,
+                day: day,
+                hour: hour,
+                minute: minute
+            )
+        )!
     }
 
     private func pausedPublication() -> FocusHistoryPublication {
