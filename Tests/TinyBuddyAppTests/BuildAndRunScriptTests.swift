@@ -2512,6 +2512,192 @@ final class BuildAndRunScriptTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
     }
 
+    func testDailyInstallerResidentLoopRequiresAProvenPidOnlyWhenProgramIsMissing() throws {
+        let repositoryURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let installer = try String(
+            contentsOf: repositoryURL.appendingPathComponent("script/tb-install.sh"),
+            encoding: .utf8
+        )
+        let canonicalizer = try XCTUnwrap(shellFunction(named: "canonical_filesystem_path", in: installer))
+        let resolver = try XCTUnwrap(shellFunction(named: "process_executable_path", in: installer))
+        let loop = try XCTUnwrap(scriptSection(
+            startingAt: "resident_wait_iterations=$((RESIDENCY_ASSERT_TIMEOUT * 2))",
+            endingBefore: "# 应用只在",
+            in: installer
+        ))
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyInstallerResidentLoopTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let installedApp = temporaryDirectory.appendingPathComponent("Applications/TinyBuddy.app")
+        let executable = installedApp.appendingPathComponent("Contents/MacOS/TinyBuddy")
+        try FileManager.default.createDirectory(
+            at: executable.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        let jobProcess = Process()
+        jobProcess.executableURL = executable
+        jobProcess.arguments = ["30"]
+        try jobProcess.run()
+        defer { jobProcess.terminate() }
+
+        func run(
+            description: String,
+            plistMatches: Bool
+        ) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
+            let fakeLaunchctl = temporaryDirectory.appendingPathComponent("launchctl-\(UUID().uuidString).sh")
+            try writeExecutable("#!/bin/bash\ncat <<'JOB'\n\(description)\nJOB\n", to: fakeLaunchctl)
+            return try runBash("""
+            set -uo pipefail
+            APP_NAME=TinyBuddy
+            INSTALL_APP=\(shellQuote(installedApp.path))
+            RESIDENT_PLIST=\(shellQuote(installedApp.appendingPathComponent("Contents/Library/LaunchAgents/com.ryukeili.TinyBuddy.resident.plist").path))
+            RESIDENCY_ASSERT_TIMEOUT=1
+            LAUNCHCTL_BIN=\(shellQuote(fakeLaunchctl.path))
+            LSOF_BIN=/usr/sbin/lsof
+            resident_plist_matches_install=\(plistMatches ? 1 : 0)
+            \(canonicalizer)
+            \(resolver)
+            \(loop)
+            printf 'verified=%s program=%s\\n' "$resident_verified" "${resident_program:-}"
+            """)
+        }
+
+        let accepted = try run(
+            description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)",
+            plistMatches: true
+        )
+        XCTAssertEqual(accepted.exitCode, 0, accepted.standardError)
+        XCTAssertTrue(accepted.standardOutput.contains("verified=1"))
+
+        // A present-but-wrong program is authoritative even when the pid matches.
+        let wrongProgram = try run(
+            description: "\tstate = running\n\tprogram = /tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy\n\tpid = \(jobProcess.processIdentifier)",
+            plistMatches: true
+        )
+        XCTAssertEqual(wrongProgram.exitCode, 0, wrongProgram.standardError)
+        XCTAssertTrue(wrongProgram.standardOutput.contains("verified=0"))
+
+        let unprovenPlist = try run(
+            description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)",
+            plistMatches: false
+        )
+        XCTAssertEqual(unprovenPlist.exitCode, 0, unprovenPlist.standardError)
+        XCTAssertTrue(unprovenPlist.standardOutput.contains("verified=0"))
+
+        let noPid = try run(description: "\tstate = running", plistMatches: true)
+        XCTAssertEqual(noPid.exitCode, 0, noPid.standardError)
+        XCTAssertTrue(noPid.standardOutput.contains("verified=0"))
+    }
+
+    func testResidentPreflightAcceptsAMissingProgramOnlyWhenPidAndPlistProveTheCanonicalInstall() throws {
+        let script = try buildAndRunScript()
+        let functions = try [
+            "canonical_filesystem_path",
+            "process_executable_path",
+            "resident_agent_domain",
+            "resident_agent_job_description",
+            "resident_agent_job_field",
+            "verify_resident_agent_preflight"
+        ]
+            .map { try XCTUnwrap(shellFunction(named: $0, in: script)) }
+            .joined(separator: "\n")
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyResidentPreflightTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let installedApp = temporaryDirectory.appendingPathComponent("Applications/TinyBuddy.app")
+        let executable = installedApp.appendingPathComponent("Contents/MacOS/TinyBuddy")
+        let agentDirectory = installedApp.appendingPathComponent("Contents/Library/LaunchAgents")
+        try FileManager.default.createDirectory(
+            at: executable.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(at: agentDirectory, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: executable.path
+        )
+        let checkedInPlist = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                "Resources/TinyBuddyApp/LaunchAgents/com.ryukeili.TinyBuddy.resident.plist"
+            )
+        try FileManager.default.copyItem(
+            at: checkedInPlist,
+            to: agentDirectory.appendingPathComponent("com.ryukeili.TinyBuddy.resident.plist")
+        )
+
+        let jobProcess = Process()
+        jobProcess.executableURL = executable
+        jobProcess.arguments = ["30"]
+        try jobProcess.run()
+        defer { jobProcess.terminate() }
+        let otherProcess = Process()
+        otherProcess.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        otherProcess.arguments = ["30"]
+        try otherProcess.run()
+        defer { otherProcess.terminate() }
+
+        func probe(
+            description: String,
+            codesignExit: Int = 0
+        ) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
+            let fakeLaunchctl = temporaryDirectory.appendingPathComponent("launchctl-\(UUID().uuidString).sh")
+            try writeExecutable("#!/bin/bash\ncat <<'JOB'\n\(description)\nJOB\n", to: fakeLaunchctl)
+            let fakeCodesign = temporaryDirectory.appendingPathComponent("codesign-\(UUID().uuidString).sh")
+            try writeExecutable("#!/bin/bash\nexit \(codesignExit)\n", to: fakeCodesign)
+            return try runBash("""
+            set -uo pipefail
+            APP_NAME=TinyBuddy
+            INSTALLED_APP=\(shellQuote(installedApp.path))
+            RESIDENT_AGENT_LABEL=com.ryukeili.TinyBuddy.resident
+            RESIDENT_AGENT_PLIST_NAME=com.ryukeili.TinyBuddy.resident.plist
+            LAUNCHCTL_BIN=\(shellQuote(fakeLaunchctl.path))
+            CODESIGN_BIN=\(shellQuote(fakeCodesign.path))
+            PLIST_BUDDY_BIN=/usr/libexec/PlistBuddy
+            LSOF_BIN=/usr/sbin/lsof
+            CURRENT_USER_UID=501
+            \(functions)
+            verify_resident_agent_preflight
+            """)
+        }
+
+        let accepted = try probe(description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)")
+        XCTAssertEqual(accepted.exitCode, 0, accepted.standardError)
+        XCTAssertTrue(accepted.standardOutput.contains("via pid"))
+
+        // A present-but-wrong program is authoritative: the matching pid must
+        // not downgrade the explicit error.
+        let wrongProgram = try probe(description: """
+        \tstate = running
+        \tprogram = /tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy
+        \tpid = \(jobProcess.processIdentifier)
+        """)
+        XCTAssertEqual(wrongProgram.exitCode, 1)
+        XCTAssertTrue(wrongProgram.standardError.contains("points at another executable"))
+
+        let noPid = try probe(description: "\tstate = running")
+        XCTAssertEqual(noPid.exitCode, 1)
+        XCTAssertTrue(noPid.standardError.contains("no running pid"))
+
+        let wrongPid = try probe(description: "\tstate = running\n\tpid = \(otherProcess.processIdentifier)")
+        XCTAssertEqual(wrongPid.exitCode, 1)
+        XCTAssertTrue(wrongPid.standardError.contains("points at another executable"))
+
+        let badSignature = try probe(
+            description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)",
+            codesignExit: 1
+        )
+        XCTAssertEqual(badSignature.exitCode, 1)
+        XCTAssertTrue(badSignature.standardError.contains("signature is invalid"))
+    }
+
     func testReleaseVerificationRequiresRunningAppAndWidgetFromInstalledBundle() throws {
         let script = try buildAndRunScript()
         let verificationFunction = try XCTUnwrap(

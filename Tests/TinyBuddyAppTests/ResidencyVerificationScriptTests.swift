@@ -211,6 +211,145 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         XCTAssertTrue(result.standardError.contains("reason=job-not-loaded"))
     }
 
+    // MARK: - launchd job without a program field
+
+    func testLaunchdJobAssertionAcceptsAMissingProgramWhenThePidAndPlistProveTheInstalledBundle() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let executable = try installRealExecutable(in: bundle)
+        let process = try startProcess(executable, arguments: ["30"])
+        defer { process.terminate() }
+        let launchctl = try makeFakeLaunchctl(description: """
+        \tstate = running
+        \tpid = \(process.processIdentifier)
+        """)
+        let result = try runChecks(
+            "verify_launchd_job",
+            appBundle: bundle,
+            launchctl: launchctl,
+            codesign: try makeFakeCodesign(exitCode: 0)
+        )
+
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        XCTAssertTrue(result.standardOutput.contains("RESIDENCY launchd=ok"))
+        XCTAssertTrue(result.standardOutput.contains("Contents/MacOS/TinyBuddy"))
+    }
+
+    func testLaunchdJobAssertionRejectsAMissingProgramWithoutAPid() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let launchctl = try makeFakeLaunchctl(description: "\tstate = running")
+        let result = try runChecks(
+            "verify_launchd_job",
+            appBundle: bundle,
+            launchctl: launchctl,
+            codesign: try makeFakeCodesign(exitCode: 0)
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=job-not-running"))
+    }
+
+    func testLaunchdJobAssertionRejectsAMissingProgramWhenThePidIsUnprovable() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let launchctl = try makeFakeLaunchctl(description: """
+        \tstate = running
+        \tpid = 999999
+        """)
+        let result = try runChecks(
+            "verify_launchd_job",
+            appBundle: bundle,
+            launchctl: launchctl,
+            codesign: try makeFakeCodesign(exitCode: 0)
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=job-pid-executable-unproven"))
+    }
+
+    func testLaunchdJobAssertionRejectsAMissingProgramWhenThePidRunsAnotherExecutable() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let process = try startProcess(URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"])
+        defer { process.terminate() }
+        let launchctl = try makeFakeLaunchctl(description: """
+        \tstate = running
+        \tpid = \(process.processIdentifier)
+        """)
+        let result = try runChecks(
+            "verify_launchd_job",
+            appBundle: bundle,
+            launchctl: launchctl,
+            codesign: try makeFakeCodesign(exitCode: 0)
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=job-pid-points-at-another-bundle"))
+    }
+
+    func testLaunchdJobAssertionRejectsAMissingProgramWhenTheEmbeddedPlistIsUnproven() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist()
+            .replacingOccurrences(
+                of: "<key>BundleProgram</key>\n\t<string>Contents/MacOS/TinyBuddy</string>",
+                with: ""
+            ))
+        let executable = try installRealExecutable(in: bundle)
+        let process = try startProcess(executable, arguments: ["30"])
+        defer { process.terminate() }
+        let launchctl = try makeFakeLaunchctl(description: """
+        \tstate = running
+        \tpid = \(process.processIdentifier)
+        """)
+        let result = try runChecks(
+            "verify_launchd_job",
+            appBundle: bundle,
+            launchctl: launchctl,
+            codesign: try makeFakeCodesign(exitCode: 0)
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=job-has-no-program-embedded-plist-unproven"))
+    }
+
+    func testLaunchdJobAssertionRejectsAMissingProgramWhenTheSignatureIsInvalid() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let executable = try installRealExecutable(in: bundle)
+        let process = try startProcess(executable, arguments: ["30"])
+        defer { process.terminate() }
+        let launchctl = try makeFakeLaunchctl(description: """
+        \tstate = running
+        \tpid = \(process.processIdentifier)
+        """)
+        let result = try runChecks(
+            "verify_launchd_job",
+            appBundle: bundle,
+            launchctl: launchctl,
+            codesign: try makeFakeCodesign(exitCode: 1)
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=job-has-no-program-bundle-signature-unproven"))
+    }
+
+    func testLaunchdJobAssertionKeepsAWrongProgramAuthoritativeEvenWhenThePidMatches() throws {
+        let bundle = try makeBundle(agentPlist: try checkedInLaunchAgentPlist())
+        let executable = try installRealExecutable(in: bundle)
+        let process = try startProcess(executable, arguments: ["30"])
+        defer { process.terminate() }
+        let launchctl = try makeFakeLaunchctl(description: """
+        \tstate = running
+        \tprogram = /tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy
+        \tpid = \(process.processIdentifier)
+        """)
+        let result = try runChecks(
+            "verify_launchd_job",
+            appBundle: bundle,
+            launchctl: launchctl,
+            codesign: try makeFakeCodesign(exitCode: 0)
+        )
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.standardError.contains("reason=job-points-at-another-bundle"))
+        XCTAssertFalse(result.standardError.contains("job-pid-points-at-another-bundle"))
+    }
+
     // MARK: - Residency record
 
     func testResidencyRecordAssertionAcceptsAFreshHealthyRecord() throws {
@@ -590,7 +729,9 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         preferences: URL? = nil,
         launchctl: URL? = nil,
         log: URL? = nil,
-        verifier: URL? = nil
+        verifier: URL? = nil,
+        codesign: URL? = nil,
+        lsof: URL? = nil
     ) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
         let script = try scriptSource()
         let checks = try XCTUnwrap(
@@ -623,10 +764,11 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         PLUTIL_BIN=/usr/bin/plutil
         PLIST_BUDDY_BIN=/usr/libexec/PlistBuddy
         DEFAULTS_BIN=/usr/bin/defaults
-        CODESIGN_BIN=/usr/bin/codesign
+        CODESIGN_BIN=\(shellQuote(codesign?.path ?? "/usr/bin/codesign"))
         DATE_BIN=/bin/date
         CURRENT_USER_UID=501
         LAUNCHCTL_BIN=\(shellQuote(launchctl?.path ?? "/bin/launchctl"))
+        LSOF_BIN=\(shellQuote(lsof?.path ?? "/usr/sbin/lsof"))
         LOG_BIN=\(shellQuote(log?.path ?? "/usr/bin/log"))
         RELEASE_VERIFIER_BINARY=\(shellQuote(verifier?.path ?? ""))
         job_domain() { printf 'gui/%s/%s\n' "$CURRENT_USER_UID" "$RESIDENT_LABEL"; }
@@ -730,6 +872,35 @@ final class ResidencyVerificationScriptTests: XCTestCase {
         try FileManager.default.createDirectory(at: executableDirectory, withIntermediateDirectories: true)
         try Data("#!/bin/bash\n".utf8).write(to: executableDirectory.appendingPathComponent("TinyBuddy"))
         return root
+    }
+
+    /// The job's pid has to be a real process for its kernel-reported text image
+    /// to be observable, and a script's text image is the interpreter. A copy of
+    /// a real Mach-O executable gives the bundle a provable pid.
+    private func installRealExecutable(in bundle: URL) throws -> URL {
+        let executable = bundle.appendingPathComponent("Contents/MacOS/TinyBuddy")
+        try FileManager.default.removeItem(at: executable)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: executable.path
+        )
+        return executable
+    }
+
+    private func startProcess(_ executable: URL, arguments: [String]) throws -> Process {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        try process.run()
+        return process
+    }
+
+    private func makeFakeCodesign(exitCode: Int) throws -> URL {
+        let directory = try makeTemporaryDirectory(named: "TinyBuddyResidencyCodesignTests")
+        let url = directory.appendingPathComponent("fake-codesign.sh")
+        try writeExecutable("#!/bin/bash\nexit \(exitCode)\n", to: url)
+        return url
     }
 
     private func residencyRecord(

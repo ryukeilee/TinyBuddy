@@ -13,6 +13,7 @@ BUILD_LOG_MODE="${TINYBUDDY_BUILD_LOG_MODE:-summary}"
 BUILD_FAILURE_TAIL_LINES="${TINYBUDDY_BUILD_FAILURE_TAIL_LINES:-120}"
 XCODEBUILD_BIN="${TINYBUDDY_XCODEBUILD_BIN:-/usr/bin/xcodebuild}"
 PS_BIN="${TINYBUDDY_PS_BIN:-/bin/ps}"
+LSOF_BIN="${TINYBUDDY_LSOF_BIN:-/usr/sbin/lsof}"
 LOG_BIN="${TINYBUDDY_LOG_BIN:-/usr/bin/log}"
 PLUGINKIT_BIN="${TINYBUDDY_PLUGINKIT_BIN:-/usr/bin/pluginkit}"
 CODESIGN_BIN="${TINYBUDDY_CODESIGN_BIN:-/usr/bin/codesign}"
@@ -1105,19 +1106,45 @@ canonical_filesystem_path() {
     suffix="/$leaf$suffix"
     path="$parent"
   done
-  if [ -e "$path" ] || [ -L "$path" ]; then
+  if [ -d "$path" ]; then
     # -P forces physical resolution; on failure resolved stays empty and the
     # literal path (and any residual suffix) is returned unchanged.
     resolved="$(cd -P -- "$path" 2>/dev/null && /bin/pwd -P)" || resolved=""
-    if [ -n "$resolved" ]; then
-      path="$resolved"
+  elif [ -e "$path" ] || [ -L "$path" ]; then
+    parent="$(cd -P -- "$(/usr/bin/dirname "$path")" 2>/dev/null && /bin/pwd -P)" || parent=""
+    if [ -n "$parent" ]; then
+      resolved="$parent/$(/usr/bin/basename "$path")"
     fi
+  fi
+  if [ -n "$resolved" ]; then
+    path="$resolved"
   fi
   if [ "$path" = "/" ]; then
     printf '%s\n' "/${suffix#/}"
   else
     printf '%s\n' "${path%/}$suffix"
   fi
+}
+
+# The executable a running process actually runs. `ps -o comm` reports the
+# command name derived from argv[0] (spoofable); the kernel's text image, read
+# through lsof, is the reliable source. Only an absolute, existing path counts.
+process_executable_path() {
+  local pid="$1"
+  local executable=""
+
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  executable="$("$LSOF_BIN" -nP -p "$pid" -a -d txt -Fn 2>/dev/null \
+    | /usr/bin/sed -n 's/^n//p' \
+    | /usr/bin/head -1 || true)"
+  case "$executable" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  [ -e "$executable" ] || return 1
+  printf '%s\n' "$executable"
 }
 
 # Installation decisions must ignore the Widget registration that Xcode's
@@ -2463,15 +2490,22 @@ resident_agent_domain() {
   printf 'gui/%s/%s\n' "$CURRENT_USER_UID" "$RESIDENT_AGENT_LABEL"
 }
 
-resident_agent_job_program() {
+resident_agent_job_description() {
   local description
 
   description="$("$LAUNCHCTL_BIN" print "$(resident_agent_domain)" 2>/dev/null || true)"
   if [ -z "$description" ]; then
     return 1
   fi
+  printf '%s\n' "$description"
+}
+
+resident_agent_job_field() {
+  local description="$1"
+  local name="$2"
+
   printf '%s\n' "$description" \
-    | /usr/bin/sed -n -E 's/^[[:space:]]*program = (.*)$/\1/p' \
+    | /usr/bin/sed -n -E "s/^[[:space:]]*${name} = (.*)$/\1/p" \
     | /usr/bin/head -1
 }
 
@@ -2480,23 +2514,63 @@ resident_agent_job_program() {
 # canonical installed executable instead of a build product or a previous
 # install location.
 verify_resident_agent_preflight() {
+  local description
   local program
+  local pid
+  local executable
+  local embedded_plist
+  local label
+  local bundle_program
+  local expected
 
-  if ! program="$(resident_agent_job_program)"; then
+  if ! description="$(resident_agent_job_description)"; then
     echo "resident agent job is not loaded for this user domain"
     return 0
   fi
-  if [ -z "$program" ]; then
-    echo "resident agent job has no program path; refusing release acceptance" >&2
+
+  expected="$(canonical_filesystem_path "$INSTALLED_APP/Contents/MacOS/$APP_NAME")"
+  program="$(resident_agent_job_field "$description" program)"
+  if [ -n "$program" ]; then
+    if [ "$(canonical_filesystem_path "$program")" != "$expected" ]; then
+      echo "resident agent job points at another executable: $program" >&2
+      return 1
+    fi
+    echo "resident agent job points at the canonical install: $program"
+    return 0
+  fi
+
+  # SMAppService can register the job without launchd printing a `program`
+  # field. The equivalent evidence is the embedded plist (Label +
+  # BundleProgram), a valid signature on the canonical install, and the running
+  # pid's kernel-reported executable. A present-but-wrong `program` never
+  # reaches this branch, and an unprovable pid never passes.
+  pid="$(resident_agent_job_field "$description" pid)"
+  case "$pid" in
+    ''|*[!0-9]*)
+      echo "resident agent job has no program path and no running pid; refusing release acceptance" >&2
+      return 1
+      ;;
+  esac
+  embedded_plist="$INSTALLED_APP/Contents/Library/LaunchAgents/$RESIDENT_AGENT_PLIST_NAME"
+  label="$("$PLIST_BUDDY_BIN" -c 'Print :Label' "$embedded_plist" 2>/dev/null || true)"
+  bundle_program="$("$PLIST_BUDDY_BIN" -c 'Print :BundleProgram' "$embedded_plist" 2>/dev/null || true)"
+  if [ "$label" != "$RESIDENT_AGENT_LABEL" ] || [ "$bundle_program" != "Contents/MacOS/$APP_NAME" ]; then
+    echo "resident agent job has no program path and its embedded plist is not proven; refusing release acceptance" >&2
     return 1
   fi
-  if [ "$(canonical_filesystem_path "$program")" \
-    != "$(canonical_filesystem_path "$INSTALLED_APP/Contents/MacOS/$APP_NAME")" ]
-  then
-    echo "resident agent job points at another executable: $program" >&2
+  if ! "$CODESIGN_BIN" --verify --deep --strict "$INSTALLED_APP" >/dev/null 2>&1; then
+    echo "resident agent job has no program path and the installed bundle signature is invalid; refusing release acceptance" >&2
     return 1
   fi
-  echo "resident agent job points at the canonical install: $program"
+  if ! executable="$(process_executable_path "$pid")"; then
+    echo "resident agent job has no program path and pid $pid has no provable executable; refusing release acceptance" >&2
+    return 1
+  fi
+  if [ "$(canonical_filesystem_path "$executable")" != "$expected" ]; then
+    echo "resident agent job pid $pid points at another executable: $executable" >&2
+    return 1
+  fi
+  echo "resident agent job points at the canonical install via pid $pid: $executable"
 }
 
 verify_resident_agent_launch_item() {
