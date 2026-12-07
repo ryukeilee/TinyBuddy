@@ -362,14 +362,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// later explicit identity modification; the registry's revision guard
     /// rejects a stale undo attempt safely.
     fileprivate var lastProjectAutoMergeUndo: TinyBuddyProjectMergeUndo?
-    private lazy var manualFocusMenuBarController = ManualFocusMenuBarController(
-        recentProjectNameProvider: { [weak self] in
-            self?.petViewModel.displayPresentation.recentProjectName
-        },
-        registeredProjectsProvider: { [weak self] in
-            self?.activeManualFocusProjects ?? []
-        }
-    )
     private var pendingCommittedGitActivity: (
         previous: GitTodayActivitySnapshot?,
         current: GitTodayActivitySnapshot
@@ -715,12 +707,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         focusBridge?.sessionEngine.committedReminderEvaluationHandler = { [weak self, weak focusBridge] reminderSnapshot in
             DispatchQueue.main.async {
                 guard let self else { return }
-                // The engine is the single lifecycle authority. Refresh both
-                // in-process control projections from that committed state so
-                // a command issued by the menu bar, HUD, or a lifecycle event
-                // cannot leave the other surface showing a stale session.
+                // The engine is the single lifecycle authority. Refresh the
+                // in-process HUD control projection from that committed state
+                // so a command issued by the HUD or a lifecycle event cannot
+                // leave the surface showing a stale session.
                 self.petViewModel.refreshManualControlState()
-                self.manualFocusMenuBarController.refresh()
                 guard let currentDay = focusBridge?.sessionEngine.currentDayIdentifier,
                       reminderSnapshot.dayIdentifier == currentDay else { return }
                 self.evaluateFocusReminders(
@@ -782,8 +773,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         focusBridge?.start()
         // Wire the session engine to the HUD for manual focus control.
         petViewModel.setFocusSessionEngine(focusBridge?.sessionEngine)
-        // Wire the menu bar controller to the same engine.
-        manualFocusMenuBarController.setEngine(focusBridge?.sessionEngine)
         replayPendingFocusSessionPublicationIfNeeded()
         refreshFocusHistoryForPresentation()
         hasFinishedCriticalStartup = true
@@ -1478,7 +1467,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // finalized session state — before the process exits; best-effort and
         // never blocking termination recovery.
         historyArchivalCoordinator.handleTermination()
-        manualFocusMenuBarController.stop()
         HUDWindowPositionController.shared.stop()
         terminationSignalSource?.cancel()
         terminationSignalSource = nil
@@ -1626,7 +1614,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         petViewModel.stopManualControlRefresh()
         focusSessionBridge?.stop()
-        manualFocusMenuBarController.stop()
         HUDWindowPositionController.shared.stop()
         authorizationCommandObservers.forEach(notificationCenter.removeObserver)
         authorizationCommandObservers.removeAll()

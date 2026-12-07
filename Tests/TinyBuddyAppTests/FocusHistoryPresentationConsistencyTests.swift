@@ -72,21 +72,19 @@ final class FocusHistoryPresentationConsistencyTests: XCTestCase {
         XCTAssertFalse(widget.contains("presentation.focusCount > 0"))
     }
 
-    func testCommittedSessionStateRefreshesHUDAndMenuBarFromTheSameEngine() throws {
+    func testCommittedSessionStateRefreshesHUDFromTheSameEngine() throws {
         let app = try source("Sources/TinyBuddy/TinyBuddyApp.swift")
-        let menu = try source("Sources/TinyBuddy/ManualFocusMenuBarController.swift")
+        let viewModel = try source("Sources/TinyBuddy/PetViewModel.swift")
 
         XCTAssertTrue(app.contains("committedReminderEvaluationHandler"))
         XCTAssertTrue(app.contains("self.petViewModel.refreshManualControlState()"))
-        XCTAssertTrue(app.contains("self.manualFocusMenuBarController.refresh()"))
-        XCTAssertTrue(menu.contains("func refresh()"))
-        XCTAssertTrue(menu.contains("let state = engine.manualControlState"))
+        XCTAssertTrue(viewModel.contains("func refreshManualControlState()"))
+        XCTAssertTrue(viewModel.contains("engine.manualControlState"))
     }
 
     func testProjectIdentityChangesRefreshLiveManualDisplaysWithoutRewritingSessions() throws {
         let engine = try source("Sources/TinyBuddyCore/FocusSessionEngine.swift")
         let viewModel = try source("Sources/TinyBuddy/PetViewModel.swift")
-        let menu = try source("Sources/TinyBuddy/ManualFocusMenuBarController.swift")
         let projectManagement = try source("Sources/TinyBuddy/ProjectManagementView.swift")
 
         XCTAssertTrue(engine.contains("projectContextResolver(session.project)"))
@@ -94,8 +92,6 @@ final class FocusHistoryPresentationConsistencyTests: XCTestCase {
         XCTAssertTrue(engine.contains("public var currentProject: FocusProjectContext?"))
         XCTAssertTrue(viewModel.contains("forName: Notification.Name(\"TinyBuddy.projectRegistryDidChange\")"))
         XCTAssertTrue(viewModel.contains("self?.refreshManualControlState()"))
-        XCTAssertTrue(menu.contains("forName: Notification.Name(\"TinyBuddy.projectRegistryDidChange\")"))
-        XCTAssertTrue(menu.contains("self?.refresh()"))
         XCTAssertTrue(projectManagement.contains("private func publishProjectRegistryDidChange()"))
         XCTAssertTrue(projectManagement.contains("publishProjectRegistryDidChange()"))
     }
