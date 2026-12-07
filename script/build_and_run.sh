@@ -13,7 +13,7 @@ BUILD_LOG_MODE="${TINYBUDDY_BUILD_LOG_MODE:-summary}"
 BUILD_FAILURE_TAIL_LINES="${TINYBUDDY_BUILD_FAILURE_TAIL_LINES:-120}"
 XCODEBUILD_BIN="${TINYBUDDY_XCODEBUILD_BIN:-/usr/bin/xcodebuild}"
 PS_BIN="${TINYBUDDY_PS_BIN:-/bin/ps}"
-LSOF_BIN="${TINYBUDDY_LSOF_BIN:-/usr/sbin/lsof}"
+VMMAP_BIN="${TINYBUDDY_VMMAP_BIN:-/usr/bin/vmmap}"
 LOG_BIN="${TINYBUDDY_LOG_BIN:-/usr/bin/log}"
 PLUGINKIT_BIN="${TINYBUDDY_PLUGINKIT_BIN:-/usr/bin/pluginkit}"
 CODESIGN_BIN="${TINYBUDDY_CODESIGN_BIN:-/usr/bin/codesign}"
@@ -1126,9 +1126,11 @@ canonical_filesystem_path() {
   fi
 }
 
-# The executable a running process actually runs. `ps -o comm` reports the
-# command name derived from argv[0] (spoofable); the kernel's text image, read
-# through lsof, is the reliable source. Only an absolute, existing path counts.
+# The executable a running process actually runs, from the kernel's own
+# proc_pidpath answer (vmmap prints it as `Path:`), not `ps -o comm`, which is
+# derived from argv[0] and can be spoofed. Exactly one Path line is required:
+# an ambiguous or missing answer is refused. Only an absolute existing path is
+# accepted.
 process_executable_path() {
   local pid="$1"
   local executable=""
@@ -1136,9 +1138,9 @@ process_executable_path() {
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  executable="$("$LSOF_BIN" -nP -p "$pid" -a -d txt -Fn 2>/dev/null \
-    | /usr/bin/sed -n 's/^n//p' \
-    | /usr/bin/head -1 || true)"
+  executable="$("$VMMAP_BIN" -w "$pid" 2>/dev/null \
+    | /usr/bin/awk -F': *' '/^Path:/ { count += 1; value = $2 }
+        END { if (count == 1) print value; else exit 1 }')" || return 1
   case "$executable" in
     /*) ;;
     *) return 1 ;;

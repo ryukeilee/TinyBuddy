@@ -2522,7 +2522,6 @@ final class BuildAndRunScriptTests: XCTestCase {
             encoding: .utf8
         )
         let canonicalizer = try XCTUnwrap(shellFunction(named: "canonical_filesystem_path", in: installer))
-        let resolver = try XCTUnwrap(shellFunction(named: "process_executable_path", in: installer))
         let loop = try XCTUnwrap(scriptSection(
             startingAt: "resident_wait_iterations=$((RESIDENCY_ASSERT_TIMEOUT * 2))",
             endingBefore: "# 应用只在",
@@ -2536,60 +2535,66 @@ final class BuildAndRunScriptTests: XCTestCase {
             at: executable.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-
-        let jobProcess = Process()
-        jobProcess.executableURL = executable
-        jobProcess.arguments = ["30"]
-        try jobProcess.run()
-        defer { jobProcess.terminate() }
+        try Data("#!/bin/bash\n".utf8).write(to: executable)
 
         func run(
             description: String,
-            plistMatches: Bool
+            plistMatches: Bool,
+            pathStub: String
         ) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
             let fakeLaunchctl = temporaryDirectory.appendingPathComponent("launchctl-\(UUID().uuidString).sh")
             try writeExecutable("#!/bin/bash\ncat <<'JOB'\n\(description)\nJOB\n", to: fakeLaunchctl)
-            return try runBash("""
+            let scriptText = """
             set -uo pipefail
             APP_NAME=TinyBuddy
             INSTALL_APP=\(shellQuote(installedApp.path))
             RESIDENT_PLIST=\(shellQuote(installedApp.appendingPathComponent("Contents/Library/LaunchAgents/com.ryukeili.TinyBuddy.resident.plist").path))
             RESIDENCY_ASSERT_TIMEOUT=1
             LAUNCHCTL_BIN=\(shellQuote(fakeLaunchctl.path))
-            LSOF_BIN=/usr/sbin/lsof
             resident_plist_matches_install=\(plistMatches ? 1 : 0)
+            process_executable_path() { \(pathStub); }
             \(canonicalizer)
-            \(resolver)
             \(loop)
             printf 'verified=%s program=%s\\n' "$resident_verified" "${resident_program:-}"
-            """)
+            """
+            return try runBash(scriptText)
         }
 
+        let matchingPath = "printf '%s\\n' \(shellQuote(executable.path))"
         let accepted = try run(
-            description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)",
-            plistMatches: true
+            description: "\tstate = running\n\tpid = 4242",
+            plistMatches: true,
+            pathStub: matchingPath
         )
         XCTAssertEqual(accepted.exitCode, 0, accepted.standardError)
         XCTAssertTrue(accepted.standardOutput.contains("verified=1"))
 
         // A present-but-wrong program is authoritative even when the pid matches.
         let wrongProgram = try run(
-            description: "\tstate = running\n\tprogram = /tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy\n\tpid = \(jobProcess.processIdentifier)",
-            plistMatches: true
+            description: "\tstate = running\n\tprogram = /tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy\n\tpid = 4242",
+            plistMatches: true,
+            pathStub: matchingPath
         )
         XCTAssertEqual(wrongProgram.exitCode, 0, wrongProgram.standardError)
         XCTAssertTrue(wrongProgram.standardOutput.contains("verified=0"))
 
         let unprovenPlist = try run(
-            description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)",
-            plistMatches: false
+            description: "\tstate = running\n\tpid = 4242",
+            plistMatches: false,
+            pathStub: matchingPath
         )
         XCTAssertEqual(unprovenPlist.exitCode, 0, unprovenPlist.standardError)
         XCTAssertTrue(unprovenPlist.standardOutput.contains("verified=0"))
 
-        let noPid = try run(description: "\tstate = running", plistMatches: true)
+        let unprovablePid = try run(
+            description: "\tstate = running\n\tpid = 4242",
+            plistMatches: true,
+            pathStub: "return 1"
+        )
+        XCTAssertEqual(unprovablePid.exitCode, 0, unprovablePid.standardError)
+        XCTAssertTrue(unprovablePid.standardOutput.contains("verified=0"))
+
+        let noPid = try run(description: "\tstate = running", plistMatches: true, pathStub: matchingPath)
         XCTAssertEqual(noPid.exitCode, 0, noPid.standardError)
         XCTAssertTrue(noPid.standardOutput.contains("verified=0"))
     }
@@ -2616,11 +2621,7 @@ final class BuildAndRunScriptTests: XCTestCase {
             withIntermediateDirectories: true
         )
         try FileManager.default.createDirectory(at: agentDirectory, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755],
-            ofItemAtPath: executable.path
-        )
+        try Data("#!/bin/bash\n".utf8).write(to: executable)
         let checkedInPlist = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -2633,19 +2634,9 @@ final class BuildAndRunScriptTests: XCTestCase {
             to: agentDirectory.appendingPathComponent("com.ryukeili.TinyBuddy.resident.plist")
         )
 
-        let jobProcess = Process()
-        jobProcess.executableURL = executable
-        jobProcess.arguments = ["30"]
-        try jobProcess.run()
-        defer { jobProcess.terminate() }
-        let otherProcess = Process()
-        otherProcess.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        otherProcess.arguments = ["30"]
-        try otherProcess.run()
-        defer { otherProcess.terminate() }
-
         func probe(
             description: String,
+            pathStub: String,
             codesignExit: Int = 0
         ) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
             let fakeLaunchctl = temporaryDirectory.appendingPathComponent("launchctl-\(UUID().uuidString).sh")
@@ -2661,14 +2652,15 @@ final class BuildAndRunScriptTests: XCTestCase {
             LAUNCHCTL_BIN=\(shellQuote(fakeLaunchctl.path))
             CODESIGN_BIN=\(shellQuote(fakeCodesign.path))
             PLIST_BUDDY_BIN=/usr/libexec/PlistBuddy
-            LSOF_BIN=/usr/sbin/lsof
             CURRENT_USER_UID=501
             \(functions)
+            process_executable_path() { \(pathStub); }
             verify_resident_agent_preflight
             """)
         }
 
-        let accepted = try probe(description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)")
+        let matchingPath = "printf '%s\\n' \(shellQuote(executable.path))"
+        let accepted = try probe(description: "\tstate = running\n\tpid = 4242", pathStub: matchingPath)
         XCTAssertEqual(accepted.exitCode, 0, accepted.standardError)
         XCTAssertTrue(accepted.standardOutput.contains("via pid"))
 
@@ -2677,21 +2669,25 @@ final class BuildAndRunScriptTests: XCTestCase {
         let wrongProgram = try probe(description: """
         \tstate = running
         \tprogram = /tmp/elsewhere/TinyBuddy.app/Contents/MacOS/TinyBuddy
-        \tpid = \(jobProcess.processIdentifier)
-        """)
+        \tpid = 4242
+        """, pathStub: matchingPath)
         XCTAssertEqual(wrongProgram.exitCode, 1)
         XCTAssertTrue(wrongProgram.standardError.contains("points at another executable"))
 
-        let noPid = try probe(description: "\tstate = running")
+        let noPid = try probe(description: "\tstate = running", pathStub: matchingPath)
         XCTAssertEqual(noPid.exitCode, 1)
         XCTAssertTrue(noPid.standardError.contains("no running pid"))
 
-        let wrongPid = try probe(description: "\tstate = running\n\tpid = \(otherProcess.processIdentifier)")
+        let wrongPid = try probe(
+            description: "\tstate = running\n\tpid = 4242",
+            pathStub: "printf '%s\\n' /bin/sleep"
+        )
         XCTAssertEqual(wrongPid.exitCode, 1)
         XCTAssertTrue(wrongPid.standardError.contains("points at another executable"))
 
         let badSignature = try probe(
-            description: "\tstate = running\n\tpid = \(jobProcess.processIdentifier)",
+            description: "\tstate = running\n\tpid = 4242",
+            pathStub: matchingPath,
             codesignExit: 1
         )
         XCTAssertEqual(badSignature.exitCode, 1)

@@ -21,7 +21,7 @@ PLUGINKIT_BIN="${PLUGINKIT_BIN:-/usr/bin/pluginkit}"
 SECURITY_BIN="${SECURITY_BIN:-/usr/bin/security}"
 PLIST_BUDDY_BIN="${PLIST_BUDDY_BIN:-/usr/libexec/PlistBuddy}"
 LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-/bin/launchctl}"
-LSOF_BIN="${LSOF_BIN:-/usr/sbin/lsof}"
+VMMAP_BIN="${VMMAP_BIN:-/usr/bin/vmmap}"
 CODESIGN_BIN="${CODESIGN_BIN:-/usr/bin/codesign}"
 PLUTIL_BIN="${PLUTIL_BIN:-/usr/bin/plutil}"
 RESIDENCY_ASSERT_TIMEOUT="${RESIDENCY_ASSERT_TIMEOUT:-30}"
@@ -172,9 +172,9 @@ canonical_filesystem_path() {
   fi
 }
 
-# 运行中进程实际执行的可执行文件。`ps -o comm` 报告的是源自 argv[0] 的命令名，
-# 可以被伪造；内核记录的 text image（经 lsof 读取）才是可靠来源。只接受存在的
-# 绝对路径。
+# 运行中进程实际执行的可执行文件：来自内核 proc_pidpath 的回答（vmmap 打印为
+# `Path:`），而不是源自 argv[0]、可被伪造的 `ps -o comm`。必须恰好一条 Path，
+# 缺失或多条含混一律拒绝；只接受存在的绝对路径。
 process_executable_path() {
   local pid="$1"
   local executable=""
@@ -182,9 +182,9 @@ process_executable_path() {
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  executable="$("$LSOF_BIN" -nP -p "$pid" -a -d txt -Fn 2>/dev/null \
-    | sed -n 's/^n//p' \
-    | head -1 || true)"
+  executable="$("$VMMAP_BIN" -w "$pid" 2>/dev/null \
+    | awk -F': *' '/^Path:/ { count += 1; value = $2 }
+        END { if (count == 1) print value; else exit 1 }')" || return 1
   case "$executable" in
     /*) ;;
     *) return 1 ;;

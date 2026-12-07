@@ -59,9 +59,8 @@ PLIST_BUDDY_BIN="${TINYBUDDY_PLIST_BUDDY_BIN:-/usr/libexec/PlistBuddy}"
 DEFAULTS_BIN="${TINYBUDDY_DEFAULTS_BIN:-/usr/bin/defaults}"
 LOG_BIN="${TINYBUDDY_LOG_BIN:-/usr/bin/log}"
 PS_BIN="${TINYBUDDY_PS_BIN:-/bin/ps}"
-LSOF_BIN="${TINYBUDDY_LSOF_BIN:-/usr/sbin/lsof}"
+VMMAP_BIN="${TINYBUDDY_VMMAP_BIN:-/usr/bin/vmmap}"
 PGREP_BIN="${TINYBUDDY_PGREP_BIN:-/usr/bin/pgrep}"
-KILL_BIN="${TINYBUDDY_KILL_BIN:-/bin/kill}"
 SWIFTC_BIN="${TINYBUDDY_SWIFTC_BIN:-swiftc}"
 DATE_BIN="${TINYBUDDY_DATE_BIN:-/bin/date}"
 CURRENT_USER_UID="${TINYBUDDY_CURRENT_USER_UID:-$(/usr/bin/id -u)}"
@@ -279,18 +278,19 @@ same_path() {
   [ -n "$lhs" ] && [ "$lhs" = "$rhs" ]
 }
 
-# The executable a running process actually runs. `ps -o comm` reports the
-# command name, which is derived from argv[0] and can be spoofed, so the text
-# image recorded by the kernel (read through lsof) is the reliable source.
-# Only an absolute path that exists is accepted.
+# The executable a running process actually runs, from the kernel's own
+# proc_pidpath answer (vmmap prints it as `Path:`), not `ps -o comm`, which is
+# derived from argv[0] and can be spoofed. Exactly one Path line is required:
+# an ambiguous or missing answer is refused. Only an absolute existing path is
+# accepted.
 process_executable_path() {
   local pid="$1"
   local executable
 
   is_positive_integer "$pid" || return 1
-  executable="$("$LSOF_BIN" -nP -p "$pid" -a -d txt -Fn 2>/dev/null \
-    | /usr/bin/sed -n 's/^n//p' \
-    | /usr/bin/head -1 || true)"
+  executable="$("$VMMAP_BIN" -w "$pid" 2>/dev/null \
+    | /usr/bin/awk -F': *' '/^Path:/ { count += 1; value = $2 }
+        END { if (count == 1) print value; else exit 1 }')" || return 1
   case "$executable" in
     /*) ;;
     *) return 1 ;;
@@ -698,6 +698,9 @@ run_restart_check() {
   local state
   local program
   local pid
+  local current_state
+  local current_pid
+  local current_program
   local killed_epoch
   local waited=0
   local new_pid
@@ -717,11 +720,11 @@ run_restart_check() {
     echo "RESTART_CHECK refused reason=job-not-loaded label=$RESIDENT_LABEL" >&2
     return 1
   fi
-  if ! resolve_job_executable "$description"; then
-    echo "RESTART_CHECK refused reason=$JOB_EXECUTABLE_REASON label=$RESIDENT_LABEL" >&2
-    return 1
-  fi
-  program="$JOB_EXECUTABLE"
+  # This mode signals the job, so it deliberately requires launchd's explicit
+  # `program` field: a pid-derived fallback would add a new signal target. The
+  # read-only status/install path is where a field-less job is accepted, after
+  # proving the plist, signature and running pid.
+  program="$(launchd_job_field "$description" program)"
   state="$(launchd_job_field "$description" state)"
   pid="$(launchd_job_field "$description" pid)"
   if ! same_path "$program" "$APP_EXECUTABLE"; then
@@ -733,9 +736,24 @@ run_restart_check() {
     return 1
   fi
 
+  # Re-read immediately before signaling: a pid that was merely sampled is not
+  # a signal target. The job must still be the same running pid running the
+  # canonical executable, and the signal is sent to the explicit job label, so
+  # it can never reach an unrelated process.
+  description="$(launchd_job_print 2>/dev/null || true)"
+  current_state="$(launchd_job_field "$description" state)"
+  current_pid="$(launchd_job_field "$description" pid)"
+  current_program="$(launchd_job_field "$description" program)"
+  if [ "$current_state" != "running" ] \
+    || [ "$current_pid" != "$pid" ] \
+    || ! same_path "$current_program" "$APP_EXECUTABLE"; then
+    echo "RESTART_CHECK refused reason=job-identity-changed state=${current_state:-absent} pid=${current_pid:-absent} program=${current_program:-absent}" >&2
+    return 1
+  fi
+
   killed_epoch="$("$DATE_BIN" '+%s')"
-  echo "RESTART_CHECK killing pid=$pid label=$RESIDENT_LABEL wait_seconds=$RESTART_WAIT_SECONDS"
-  "$KILL_BIN" -9 "$pid" || return 1
+  echo "RESTART_CHECK killing job=$RESIDENT_LABEL pid=$pid wait_seconds=$RESTART_WAIT_SECONDS"
+  "$LAUNCHCTL_BIN" kill SIGKILL "$(job_domain)" || return 1
 
   # The new process and the record it writes are two separate effects of the
   # relaunch, so a visible PID alone is not evidence: keep polling until the
