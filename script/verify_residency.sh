@@ -59,8 +59,8 @@ PLIST_BUDDY_BIN="${TINYBUDDY_PLIST_BUDDY_BIN:-/usr/libexec/PlistBuddy}"
 DEFAULTS_BIN="${TINYBUDDY_DEFAULTS_BIN:-/usr/bin/defaults}"
 LOG_BIN="${TINYBUDDY_LOG_BIN:-/usr/bin/log}"
 PS_BIN="${TINYBUDDY_PS_BIN:-/bin/ps}"
+VMMAP_BIN="${TINYBUDDY_VMMAP_BIN:-/usr/bin/vmmap}"
 PGREP_BIN="${TINYBUDDY_PGREP_BIN:-/usr/bin/pgrep}"
-KILL_BIN="${TINYBUDDY_KILL_BIN:-/bin/kill}"
 SWIFTC_BIN="${TINYBUDDY_SWIFTC_BIN:-swiftc}"
 DATE_BIN="${TINYBUDDY_DATE_BIN:-/bin/date}"
 CURRENT_USER_UID="${TINYBUDDY_CURRENT_USER_UID:-$(/usr/bin/id -u)}"
@@ -249,11 +249,18 @@ canonical_path() {
     suffix="/$leaf$suffix"
     path="$parent"
   done
-  if [ -e "$path" ] || [ -L "$path" ]; then
+  if [ -d "$path" ]; then
     resolved="$(cd -P -- "$path" 2>/dev/null && pwd -P)" || resolved=""
-    if [ -n "$resolved" ]; then
-      path="$resolved"
+  elif [ -e "$path" ] || [ -L "$path" ]; then
+    # `cd` cannot enter a file, but its parent still carries the aliases
+    # (/var -> /private/var) that make two spellings of one executable differ.
+    parent="$(cd -P -- "$(dirname "$path")" 2>/dev/null && pwd -P)" || parent=""
+    if [ -n "$parent" ]; then
+      resolved="$parent/$(basename "$path")"
     fi
+  fi
+  if [ -n "$resolved" ]; then
+    path="$resolved"
   fi
   if [ "$path" = "/" ]; then
     printf '%s\n' "/${suffix#/}"
@@ -269,6 +276,27 @@ same_path() {
   lhs="$(canonical_path "$1")"
   rhs="$(canonical_path "$2")"
   [ -n "$lhs" ] && [ "$lhs" = "$rhs" ]
+}
+
+# The executable a running process actually runs, from the kernel's own
+# proc_pidpath answer (vmmap prints it as `Path:`), not `ps -o comm`, which is
+# derived from argv[0] and can be spoofed. Exactly one Path line is required:
+# an ambiguous or missing answer is refused. Only an absolute existing path is
+# accepted.
+process_executable_path() {
+  local pid="$1"
+  local executable
+
+  is_positive_integer "$pid" || return 1
+  executable="$("$VMMAP_BIN" -w "$pid" 2>/dev/null \
+    | /usr/bin/awk -F': *' '/^Path:/ { count += 1; value = $2 }
+        END { if (count == 1) print value; else exit 1 }')" || return 1
+  case "$executable" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  [ -e "$executable" ] || return 1
+  printf '%s\n' "$executable"
 }
 
 residency_record_dump() {
@@ -379,6 +407,53 @@ launchd_job_field() {
     | head -1
 }
 
+# Resolve the executable a loaded job runs. launchd's `program` field is
+# authoritative whenever it is printed. An SMAppService-registered job can omit
+# it, so the equivalent evidence is the embedded agent plist (Label +
+# BundleProgram), the bundle's valid code signature, and the running pid's
+# kernel-reported executable. A present but wrong `program` is never replaced
+# by the pid, and an unprovable pid never passes.
+resolve_job_executable() {
+  local description="$1"
+  local program
+  local state
+  local pid
+  local executable
+
+  JOB_EXECUTABLE=""
+  JOB_EXECUTABLE_SOURCE=""
+  JOB_EXECUTABLE_REASON=""
+
+  program="$(launchd_job_field "$description" program)"
+  if [ -n "$program" ]; then
+    JOB_EXECUTABLE="$program"
+    JOB_EXECUTABLE_SOURCE="program"
+    return 0
+  fi
+
+  state="$(launchd_job_field "$description" state)"
+  pid="$(launchd_job_field "$description" pid)"
+  if [ "$state" != "running" ] || ! is_positive_integer "${pid:-}"; then
+    JOB_EXECUTABLE_REASON="job-not-running state=${state:-absent} pid=${pid:-absent}"
+    return 1
+  fi
+  if ! verify_embedded_agent_plist >/dev/null 2>&1; then
+    JOB_EXECUTABLE_REASON="job-has-no-program-embedded-plist-unproven"
+    return 1
+  fi
+  if ! verify_bundle_signature >/dev/null 2>&1; then
+    JOB_EXECUTABLE_REASON="job-has-no-program-bundle-signature-unproven"
+    return 1
+  fi
+  if ! executable="$(process_executable_path "$pid")"; then
+    JOB_EXECUTABLE_REASON="job-pid-executable-unproven pid=$pid"
+    return 1
+  fi
+  JOB_EXECUTABLE="$executable"
+  JOB_EXECUTABLE_SOURCE="pid"
+  return 0
+}
+
 verify_launchd_job() {
   local description
   local program
@@ -389,16 +464,20 @@ verify_launchd_job() {
     echo "RESIDENCY launchd=failed reason=job-not-loaded label=$RESIDENT_LABEL" >&2
     return 1
   fi
-  program="$(launchd_job_field "$description" program)"
+  if ! resolve_job_executable "$description"; then
+    echo "RESIDENCY launchd=failed reason=$JOB_EXECUTABLE_REASON label=$RESIDENT_LABEL" >&2
+    return 1
+  fi
+  program="$JOB_EXECUTABLE"
   state="$(launchd_job_field "$description" state)"
   pid="$(launchd_job_field "$description" pid)"
 
-  if [ -z "$program" ]; then
-    echo "RESIDENCY launchd=failed reason=job-has-no-program label=$RESIDENT_LABEL" >&2
-    return 1
-  fi
   if ! same_path "$program" "$APP_EXECUTABLE"; then
-    echo "RESIDENCY launchd=failed reason=job-points-at-another-bundle program=$program expected=$APP_EXECUTABLE" >&2
+    if [ "$JOB_EXECUTABLE_SOURCE" = "pid" ]; then
+      echo "RESIDENCY launchd=failed reason=job-pid-points-at-another-bundle executable=$program expected=$APP_EXECUTABLE" >&2
+    else
+      echo "RESIDENCY launchd=failed reason=job-points-at-another-bundle program=$program expected=$APP_EXECUTABLE" >&2
+    fi
     return 1
   fi
   if [ "$state" != "running" ] || ! is_positive_integer "${pid:-}"; then
@@ -619,6 +698,9 @@ run_restart_check() {
   local state
   local program
   local pid
+  local current_state
+  local current_pid
+  local current_program
   local killed_epoch
   local waited=0
   local new_pid
@@ -638,6 +720,10 @@ run_restart_check() {
     echo "RESTART_CHECK refused reason=job-not-loaded label=$RESIDENT_LABEL" >&2
     return 1
   fi
+  # This mode signals the job, so it deliberately requires launchd's explicit
+  # `program` field: a pid-derived fallback would add a new signal target. The
+  # read-only status/install path is where a field-less job is accepted, after
+  # proving the plist, signature and running pid.
   program="$(launchd_job_field "$description" program)"
   state="$(launchd_job_field "$description" state)"
   pid="$(launchd_job_field "$description" pid)"
@@ -650,9 +736,24 @@ run_restart_check() {
     return 1
   fi
 
+  # Re-read immediately before signaling: a pid that was merely sampled is not
+  # a signal target. The job must still be the same running pid running the
+  # canonical executable, and the signal is sent to the explicit job label, so
+  # it can never reach an unrelated process.
+  description="$(launchd_job_print 2>/dev/null || true)"
+  current_state="$(launchd_job_field "$description" state)"
+  current_pid="$(launchd_job_field "$description" pid)"
+  current_program="$(launchd_job_field "$description" program)"
+  if [ "$current_state" != "running" ] \
+    || [ "$current_pid" != "$pid" ] \
+    || ! same_path "$current_program" "$APP_EXECUTABLE"; then
+    echo "RESTART_CHECK refused reason=job-identity-changed state=${current_state:-absent} pid=${current_pid:-absent} program=${current_program:-absent}" >&2
+    return 1
+  fi
+
   killed_epoch="$("$DATE_BIN" '+%s')"
-  echo "RESTART_CHECK killing pid=$pid label=$RESIDENT_LABEL wait_seconds=$RESTART_WAIT_SECONDS"
-  "$KILL_BIN" -9 "$pid" || return 1
+  echo "RESTART_CHECK killing job=$RESIDENT_LABEL pid=$pid wait_seconds=$RESTART_WAIT_SECONDS"
+  "$LAUNCHCTL_BIN" kill SIGKILL "$(job_domain)" || return 1
 
   # The new process and the record it writes are two separate effects of the
   # relaunch, so a visible PID alone is not evidence: keep polling until the

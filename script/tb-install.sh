@@ -21,6 +21,7 @@ PLUGINKIT_BIN="${PLUGINKIT_BIN:-/usr/bin/pluginkit}"
 SECURITY_BIN="${SECURITY_BIN:-/usr/bin/security}"
 PLIST_BUDDY_BIN="${PLIST_BUDDY_BIN:-/usr/libexec/PlistBuddy}"
 LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-/bin/launchctl}"
+VMMAP_BIN="${VMMAP_BIN:-/usr/bin/vmmap}"
 CODESIGN_BIN="${CODESIGN_BIN:-/usr/bin/codesign}"
 PLUTIL_BIN="${PLUTIL_BIN:-/usr/bin/plutil}"
 RESIDENCY_ASSERT_TIMEOUT="${RESIDENCY_ASSERT_TIMEOUT:-30}"
@@ -150,19 +151,46 @@ canonical_filesystem_path() {
     suffix="/$leaf$suffix"
     path="$parent"
   done
-  if [ -e "$path" ] || [ -L "$path" ]; then
+  if [ -d "$path" ]; then
     # 尽力而为：无法解析时保留原路径，比较仍然要求规范化后的全路径相等。
     # -P 保证物理解析；解析失败时 resolved 为空，path 原样保留。
     resolved="$(cd -P -- "$path" 2>/dev/null && pwd -P)" || resolved=""
-    if [ -n "$resolved" ]; then
-      path="$resolved"
+  elif [ -e "$path" ] || [ -L "$path" ]; then
+    # cd 不能进入文件，但其父目录仍带有 /var -> /private/var 一类别名。
+    parent="$(cd -P -- "$(dirname "$path")" 2>/dev/null && pwd -P)" || parent=""
+    if [ -n "$parent" ]; then
+      resolved="$parent/$(basename "$path")"
     fi
+  fi
+  if [ -n "$resolved" ]; then
+    path="$resolved"
   fi
   if [ "$path" = "/" ]; then
     printf '%s\n' "/${suffix#/}"
   else
     printf '%s\n' "${path%/}$suffix"
   fi
+}
+
+# 运行中进程实际执行的可执行文件：来自内核 proc_pidpath 的回答（vmmap 打印为
+# `Path:`），而不是源自 argv[0]、可被伪造的 `ps -o comm`。必须恰好一条 Path，
+# 缺失或多条含混一律拒绝；只接受存在的绝对路径。
+process_executable_path() {
+  local pid="$1"
+  local executable=""
+
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  executable="$("$VMMAP_BIN" -w "$pid" 2>/dev/null \
+    | awk -F': *' '/^Path:/ { count += 1; value = $2 }
+        END { if (count == 1) print value; else exit 1 }')" || return 1
+  case "$executable" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  [ -e "$executable" ] || return 1
+  printf '%s\n' "$executable"
 }
 
 # 安装唯一性判定使用的注册表视图：Xcode 构建时的 RegisterWithLaunchServices
@@ -372,6 +400,15 @@ fi
 if ! resident_codesign_output="$("$CODESIGN_BIN" --verify --deep --strict "$INSTALL_APP" 2>&1)"; then
   fail "安装包签名验证失败: $resident_codesign_output"
 fi
+# 缺 `program` 字段时唯一允许的同等证据：内嵌 plist 的 Label + BundleProgram
+# 必须指向本 App（签名已在上面验证）。任一不符就不允许用 PID 路径兜底。
+resident_label="$("$PLIST_BUDDY_BIN" -c 'Print :Label' "$RESIDENT_PLIST" 2>/dev/null || true)"
+resident_bundle_program="$("$PLIST_BUDDY_BIN" -c 'Print :BundleProgram' "$RESIDENT_PLIST" 2>/dev/null || true)"
+resident_plist_matches_install=0
+if [ "$resident_label" = "com.ryukeili.TinyBuddy.resident" ] \
+  && [ "$resident_bundle_program" = "Contents/MacOS/$APP_NAME" ]; then
+  resident_plist_matches_install=1
+fi
 
 info "等待 resident agent 就绪 ..."
 resident_wait_iterations=$((RESIDENCY_ASSERT_TIMEOUT * 2))
@@ -385,9 +422,16 @@ while [ "$resident_attempt" -lt "$resident_wait_iterations" ]; do
   case "$resident_pid" in
     ''|*[!0-9]*) resident_pid="" ;;
   esac
-  if [ "$resident_state" = "running" ] && [ -n "$resident_pid" ] && \
-     [ "$(canonical_filesystem_path "$resident_program")" = "$(canonical_filesystem_path "$INSTALL_APP/Contents/MacOS/$APP_NAME")" ]; then
+  # 有 program 字段时它说了算，错误的 program 绝不回退到 PID。只有字段缺失、
+  # 且 plist 已证明指向本 App 时，才读取该 job PID 的内核级实际路径。
+  resident_executable="$resident_program"
+  if [ -z "$resident_program" ] && [ "$resident_plist_matches_install" -eq 1 ]; then
+    resident_executable="$(process_executable_path "$resident_pid" || true)"
+  fi
+  if [ "$resident_state" = "running" ] && [ -n "$resident_pid" ] && [ -n "$resident_executable" ] && \
+     [ "$(canonical_filesystem_path "$resident_executable")" = "$(canonical_filesystem_path "$INSTALL_APP/Contents/MacOS/$APP_NAME")" ]; then
     resident_verified=1
+    resident_program="$resident_executable"
     break
   fi
   resident_attempt=$((resident_attempt + 1))
