@@ -1990,31 +1990,43 @@ final class BuildAndRunScriptTests: XCTestCase {
     }
 
     func testProcessIdsMatchesFullWidgetExecutableNameBeyondPgrepLimit() throws {
+        let script = try buildAndRunScript()
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
+        )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let executablePathFunction = try XCTUnwrap(
+            shellFunction(named: "process_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
         let processIDsFunction = try XCTUnwrap(
-            shellFunction(named: "process_ids", in: try buildAndRunScript())
+            shellFunction(named: "process_ids", in: script)
         )
-        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyProcessIDTests")
-        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
-        let fakePS = temporaryDirectory.appendingPathComponent("fake-ps.sh")
-        try Data("""
-        #!/bin/bash
-        echo '  101 501 /Applications/TinyBuddy.app/Contents/PlugIns/TinyBuddyWidgetExtension.appex/Contents/MacOS/TinyBuddyWidgetExtension'
-        echo '  102 501 /tmp/TinyBuddyWidgetExtensionHelper'
-        echo '  103 501 /Applications/TinyBuddy.app/Contents/MacOS/TinyBuddy'
-        echo '  104 502 /tmp/Old/TinyBuddy.app/Contents/PlugIns/TinyBuddyWidgetExtension.appex/Contents/MacOS/TinyBuddyWidgetExtension'
-        echo '  105 501 TinyBuddyWidgetExtension'
-        """.utf8).write(to: fakePS)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755],
-            ofItemAtPath: fakePS.path
-        )
+        let fixture = try makeInstalledBundleFixture()
+        let stubs = try makeProcessInspectionStubs(processes: [
+            (pid: "101", uid: "501", comm: fixture.widgetExecutable, executable: fixture.widgetExecutable),
+            (pid: "102", uid: "501", comm: "/tmp/TinyBuddyWidgetExtensionHelper", executable: "/tmp/TinyBuddyWidgetExtensionHelper"),
+            (pid: "103", uid: "501", comm: fixture.executable, executable: fixture.executable),
+            (pid: "104", uid: "502", comm: "Contents/MacOS/TinyBuddyWidgetExtension", executable: fixture.widgetExecutable),
+            (pid: "105", uid: "501", comm: "TinyBuddyWidgetExtension", executable: "/opt/other/TinyBuddyWidgetExtension"),
+        ])
 
         let result = try runBash("""
         set -euo pipefail
-        PS_BIN=\(shellQuote(fakePS.path))
+        PS_BIN=\(shellQuote(stubs.ps.path))
+        VMMAP_BIN=\(shellQuote(stubs.vmmap.path))
         CURRENT_USER_UID=501
         APP_NAME=TinyBuddy
         WIDGET_EXTENSION_NAME=TinyBuddyWidgetExtension
+        INSTALLED_APP=\(shellQuote(fixture.app.path))
+        \(canonicalPathFunction)
+        \(kernelPathFunction)
+        \(executablePathFunction)
+        \(installedFunction)
         \(processIDsFunction)
         process_ids TinyBuddyWidgetExtension
         """)
@@ -2022,6 +2034,318 @@ final class BuildAndRunScriptTests: XCTestCase {
         XCTAssertEqual(result.exitCode, 0, result.standardError)
         XCTAssertEqual(result.standardOutput, "101 ", result.standardError)
         XCTAssertFalse(processIDsFunction.contains("pgrep"))
+    }
+
+    func testProcessIdsSeesTheAppLaunchedByItsResidentAgent() throws {
+        // The embedded resident LaunchAgent is submitted with the
+        // bundle-relative `BundleProgram`, so `ps -o comm` reports
+        // `Contents/MacOS/TinyBuddy` for the instance that owns the
+        // installation. Identity has to come from the kernel's executable path,
+        // otherwise activation can neither stop that instance nor verify it.
+        let script = try buildAndRunScript()
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
+        )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let executablePathFunction = try XCTUnwrap(
+            shellFunction(named: "process_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
+        let presentFunction = try XCTUnwrap(
+            shellFunction(named: "process_candidate_still_present", in: script)
+        )
+        let processIDsFunction = try XCTUnwrap(
+            shellFunction(named: "process_ids", in: script)
+        )
+        let contractFunction = try XCTUnwrap(
+            shellFunction(named: "process_matches_release_contract", in: script)
+        )
+        let fixture = try makeInstalledBundleFixture()
+        let derivedDataExecutable = "/Users/dev/Library/Developer/Xcode/DerivedData/TinyBuddy-"
+            + "abc/Build/Products/Release/TinyBuddy.app/Contents/MacOS/TinyBuddy"
+        let stubs = try makeProcessInspectionStubs(processes: [
+            (pid: "201", uid: "501", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+            (pid: "202", uid: "501", comm: fixture.executable, executable: fixture.executable),
+            (pid: "203", uid: "501", comm: derivedDataExecutable, executable: derivedDataExecutable),
+            (pid: "204", uid: "502", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+        ])
+
+        let result = try runBash("""
+        set -euo pipefail
+        PS_BIN=\(shellQuote(stubs.ps.path))
+        VMMAP_BIN=\(shellQuote(stubs.vmmap.path))
+        CURRENT_USER_UID=501
+        APP_NAME=TinyBuddy
+        WIDGET_EXTENSION_NAME=TinyBuddyWidgetExtension
+        INSTALLED_APP=\(shellQuote(fixture.app.path))
+        \(canonicalPathFunction)
+        \(kernelPathFunction)
+        \(executablePathFunction)
+        \(installedFunction)
+        \(presentFunction)
+        \(processIDsFunction)
+        \(contractFunction)
+        printf 'ids=%s\n' "$(process_ids TinyBuddy | /usr/bin/sed 's/ *$//')"
+        process_matches_release_contract 201 TinyBuddy && printf 'agent=matched\n'
+        if process_matches_release_contract 203 TinyBuddy; then printf 'otherlayout=matched\n'; fi
+        if process_matches_release_contract 204 TinyBuddy; then printf 'otheruser=matched\n'; fi
+        """)
+
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        XCTAssertTrue(result.standardOutput.contains("ids=201 202"), result.standardOutput)
+        XCTAssertTrue(result.standardOutput.contains("agent=matched"), result.standardOutput)
+        XCTAssertFalse(result.standardOutput.contains("otherlayout=matched"), result.standardOutput)
+        XCTAssertFalse(result.standardOutput.contains("otheruser=matched"), result.standardOutput)
+    }
+
+    func testProcessIdsFailsClosedWhenALiveCandidateHasNoKernelExecutablePath() throws {
+        let script = try buildAndRunScript()
+        let fixture = try makeInstalledBundleFixture()
+        let stubs = try makeProcessInspectionStubs(
+            processes: [
+                (pid: "301", uid: "501", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+            ],
+            unreadablePids: ["301"]
+        )
+
+        let result = try runBash(processIdsPrelude(script: script, fixture: fixture, stubs: stubs) + """
+        process_ids TinyBuddy
+        """)
+
+        XCTAssertNotEqual(result.exitCode, 0, result.standardOutput)
+        XCTAssertTrue(
+            result.standardError.contains("cannot establish the kernel executable path"),
+            result.standardError
+        )
+    }
+
+    func testProcessIdsSkipsACandidateThatExitedBeforeItsIdentityWasRead() throws {
+        let script = try buildAndRunScript()
+        let fixture = try makeInstalledBundleFixture()
+        let stubs = try makeProcessInspectionStubs(
+            processes: [
+                (pid: "302", uid: "501", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+            ],
+            vanishedPids: ["302"]
+        )
+
+        let result = try runBash(processIdsPrelude(script: script, fixture: fixture, stubs: stubs) + """
+        process_ids TinyBuddy
+        """)
+
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        XCTAssertEqual(result.standardOutput, "", result.standardError)
+    }
+
+    func testAbandonedExitWaitToleratesATransitionalUnreadableIdentity() throws {
+        // A process that is shutting down can stay visible for a moment after
+        // `vmmap` stops resolving it. Waiting has to keep watching until its own
+        // deadline instead of failing on the unknown identity.
+        let script = try buildAndRunScript()
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
+        )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
+        let presentFunction = try XCTUnwrap(
+            shellFunction(named: "process_candidate_still_present", in: script)
+        )
+        let processIDsFunction = try XCTUnwrap(
+            shellFunction(named: "process_ids", in: script)
+        )
+        let waitFunction = try XCTUnwrap(
+            shellFunction(named: "wait_for_process_exit", in: script)
+        )
+        let fixture = try makeInstalledBundleFixture()
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyExitWaitTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let counter = temporaryDirectory.appendingPathComponent("polls")
+        let fakePS = temporaryDirectory.appendingPathComponent("fake-ps.sh")
+        try writeExecutable("""
+        #!/bin/bash
+        case "${1:-}" in
+          -axo)
+            count=$(cat \(shellQuote(counter.path)) 2>/dev/null || printf '0')
+            count=$((count + 1))
+            printf '%s' "$count" >\(shellQuote(counter.path))
+            if [ "$count" -le "$VISIBLE_POLLS" ]; then
+              printf '  401 501 S Contents/MacOS/TinyBuddy\\n'
+            fi
+            ;;
+          -p)
+            case "${2:-}" in
+              401) printf '501 S Contents/MacOS/TinyBuddy\\n' ;;
+              *) exit 1 ;;
+            esac
+            ;;
+          *)
+            exit 64
+            ;;
+        esac
+        """, to: fakePS)
+        let fakeVmmap = temporaryDirectory.appendingPathComponent("fake-vmmap.sh")
+        try writeExecutable("#!/bin/bash\nexit 1\n", to: fakeVmmap)
+
+        func run(visiblePolls: String, timeout: String) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
+            try? FileManager.default.removeItem(at: counter)
+            return try runBash("""
+            set -euo pipefail
+            PS_BIN=\(shellQuote(fakePS.path))
+            VMMAP_BIN=\(shellQuote(fakeVmmap.path))
+            VISIBLE_POLLS=\(shellQuote(visiblePolls))
+            export VISIBLE_POLLS
+            CURRENT_USER_UID=501
+            APP_NAME=TinyBuddy
+            INSTALLED_APP=\(shellQuote(fixture.app.path))
+            \(canonicalPathFunction)
+            \(kernelPathFunction)
+            \(installedFunction)
+            \(presentFunction)
+            \(processIDsFunction)
+            \(waitFunction)
+            wait_for_process_exit TinyBuddy \(shellQuote(timeout))
+            """)
+        }
+
+        let disappears = try run(visiblePolls: "1", timeout: "5")
+        XCTAssertEqual(disappears.exitCode, 0, disappears.standardError)
+
+        // The wait keeps polling an unreadable identity until its own deadline
+        // instead of failing on the first unknown read.
+        let neverDisappears = try run(visiblePolls: "999", timeout: "2")
+        XCTAssertEqual(neverDisappears.exitCode, 1, neverDisappears.standardError)
+        XCTAssertTrue(
+            neverDisappears.standardError.contains("timed out waiting for TinyBuddy to exit"),
+            neverDisappears.standardError
+        )
+        // Case one is what proves the retry: its only visible poll has an
+        // unreadable identity, so a fail-closed wait would have reported
+        // failure instead of the clean exit it returns.
+    }
+
+    private func processIdsPrelude(
+        script: String,
+        fixture: (app: URL, executable: String, widgetExecutable: String),
+        stubs: (ps: URL, vmmap: URL)
+    ) throws -> String {
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
+        )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
+        let presentFunction = try XCTUnwrap(
+            shellFunction(named: "process_candidate_still_present", in: script)
+        )
+        let processIDsFunction = try XCTUnwrap(
+            shellFunction(named: "process_ids", in: script)
+        )
+        return """
+        set -euo pipefail
+        PS_BIN=\(shellQuote(stubs.ps.path))
+        VMMAP_BIN=\(shellQuote(stubs.vmmap.path))
+        CURRENT_USER_UID=501
+        APP_NAME=TinyBuddy
+        WIDGET_EXTENSION_NAME=TinyBuddyWidgetExtension
+        INSTALLED_APP=\(shellQuote(fixture.app.path))
+        \(canonicalPathFunction)
+        \(kernelPathFunction)
+        \(installedFunction)
+        \(presentFunction)
+        \(processIDsFunction)
+
+        """
+    }
+
+    private func makeInstalledBundleFixture() throws -> (app: URL, executable: String, widgetExecutable: String) {
+        let directory = try makeTemporaryDirectory(named: "TinyBuddyInstalledBundle")
+        let app = directory.appendingPathComponent("TinyBuddy.app")
+        let appExecutable = app.appendingPathComponent("Contents/MacOS/TinyBuddy")
+        let appex = app.appendingPathComponent(
+            "Contents/PlugIns/TinyBuddyWidgetExtension.appex/Contents/MacOS"
+        )
+        try FileManager.default.createDirectory(
+            at: appExecutable.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(at: appex, withIntermediateDirectories: true)
+        try Data("#!/bin/bash\n".utf8).write(to: appExecutable)
+        try Data("#!/bin/bash\n".utf8).write(
+            to: appex.appendingPathComponent("TinyBuddyWidgetExtension")
+        )
+        return (
+            app,
+            appExecutable.path,
+            appex.appendingPathComponent("TinyBuddyWidgetExtension").path
+        )
+    }
+
+    private func makeProcessInspectionStubs(
+        processes: [(pid: String, uid: String, comm: String, executable: String)],
+        vanishedPids: [String] = [],
+        unreadablePids: [String] = []
+    ) throws -> (ps: URL, vmmap: URL) {
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyProcessInspectionTests")
+        let psTable = processes
+            .map { "  \($0.pid) \($0.uid) S \($0.comm)" }
+            .joined(separator: "\n")
+        let presentCases = processes
+            .filter { !vanishedPids.contains($0.pid) }
+            .map { "    \($0.pid)) uid=\($0.uid) state=S comm=\(shellQuote($0.comm)) ;;" }
+            .joined(separator: "\n")
+        let fakePS = temporaryDirectory.appendingPathComponent("fake-ps.sh")
+        try writeExecutable("""
+        #!/bin/bash
+        case "${1:-}" in
+          -axo)
+            cat <<'PS'
+        \(psTable)
+        PS
+            ;;
+          -p)
+            case "${2:-}" in
+        \(presentCases)
+              *) exit 1 ;;
+            esac
+            case "$*" in
+              *"stat="*) printf '%s %s %s\\n' "$uid" "$state" "$comm" ;;
+              *) printf '%s\\n' "$uid" ;;
+            esac
+            ;;
+          *)
+            exit 64
+            ;;
+        esac
+        """, to: fakePS)
+
+        let readable = processes.filter {
+            !vanishedPids.contains($0.pid) && !unreadablePids.contains($0.pid)
+        }
+        let vmmapCases = readable
+            .map { "    \($0.pid)) printf 'Path:            %s\\n' \(shellQuote($0.executable)) ;;" }
+            .joined(separator: "\n")
+        let fakeVmmap = temporaryDirectory.appendingPathComponent("fake-vmmap.sh")
+        try writeExecutable("""
+        #!/bin/bash
+        case "${!#}" in
+        \(vmmapCases)
+          *)
+            exit 1
+            ;;
+        esac
+        """, to: fakeVmmap)
+        return (fakePS, fakeVmmap)
     }
 
     func testWidgetSnapshotConsumptionRequiresExactRevisionAfterChangeAndCompatibleRevisionWhenStable() throws {
@@ -2064,7 +2388,7 @@ final class BuildAndRunScriptTests: XCTestCase {
         XCTAssertTrue(prefixCollision.standardError.contains("did not log consumption"))
 
         let exactMatch = try run(revision: "4")
-        XCTAssertEqual(exactMatch.exitCode, 0)
+        XCTAssertEqual(exactMatch.exitCode, 0, exactMatch.standardError)
         XCTAssertTrue(exactMatch.standardOutput.contains("revision=4 day=2026-07-17"))
 
         let stablePriorRevision = try run(revision: "3", contentChanged: false)
@@ -2084,9 +2408,32 @@ final class BuildAndRunScriptTests: XCTestCase {
     }
 
     func testHUDSnapshotConsumptionRequiresExactRevisionAndDay() throws {
-        let verificationFunction = try XCTUnwrap(
-            shellFunction(named: "verify_hud_snapshot_consumption", in: try buildAndRunScript())
+        let script = try buildAndRunScript()
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
         )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let executablePathFunction = try XCTUnwrap(
+            shellFunction(named: "process_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
+        let processIDsFunction = try XCTUnwrap(
+            shellFunction(named: "process_ids", in: script)
+        )
+        let instancePidsFunction = try XCTUnwrap(
+            shellFunction(named: "current_installed_instance_pids", in: script)
+        )
+        let verificationFunction = try XCTUnwrap(
+            shellFunction(named: "verify_hud_snapshot_consumption", in: script)
+        )
+        let fixture = try makeInstalledBundleFixture()
+        let stubs = try makeProcessInspectionStubs(processes: [
+            (pid: "998", uid: "501", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+        ])
         let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyHUDSnapshotLogTests")
         defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
         let fakeLog = temporaryDirectory.appendingPathComponent("fake-log.sh")
@@ -2109,10 +2456,21 @@ final class BuildAndRunScriptTests: XCTestCase {
             LOG_BIN=\(shellQuote(fakeLog.path))
             FAKE_REVISION=\(shellQuote(revision))
             export FAKE_REVISION
+            PS_BIN=\(shellQuote(stubs.ps.path))
+            VMMAP_BIN=\(shellQuote(stubs.vmmap.path))
+            CURRENT_USER_UID=501
+            APP_NAME=TinyBuddy
+            INSTALLED_APP=\(shellQuote(fixture.app.path))
             APP_RUNTIME_TIMEOUT=0
             SANDBOX_RECOVERY_TIMEOUT=0
+            \(canonicalPathFunction)
+            \(kernelPathFunction)
+            \(executablePathFunction)
+            \(installedFunction)
+            \(processIDsFunction)
+            \(instancePidsFunction)
             \(verificationFunction)
-            verify_hud_snapshot_consumption 998 2 4 2026-07-17
+            verify_hud_snapshot_consumption \(shellQuote(fixture.executable)) '' 2 4 2026-07-17
             """)
         }
 
@@ -2121,8 +2479,8 @@ final class BuildAndRunScriptTests: XCTestCase {
         XCTAssertTrue(prefixCollision.standardError.contains("did not log consumption"))
 
         let exactMatch = try run(revision: "4")
-        XCTAssertEqual(exactMatch.exitCode, 0)
-        XCTAssertTrue(exactMatch.standardOutput.contains("revision=4 day=2026-07-17"))
+        XCTAssertEqual(exactMatch.exitCode, 0, exactMatch.standardError)
+        XCTAssertTrue(exactMatch.standardOutput.contains("revision=4 day=2026-07-17"), exactMatch.standardError)
     }
 
     func testTelemetryModeIncludesReleaseHUDAndWidgetSubsystem() throws {
@@ -2136,9 +2494,32 @@ final class BuildAndRunScriptTests: XCTestCase {
     }
 
     func testHUDVerificationRequiresExactTelemetryFromTheFreshAppProcess() throws {
-        let verificationFunction = try XCTUnwrap(
-            shellFunction(named: "verify_hud_window", in: try buildAndRunScript())
+        let script = try buildAndRunScript()
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
         )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let executablePathFunction = try XCTUnwrap(
+            shellFunction(named: "process_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
+        let processIDsFunction = try XCTUnwrap(
+            shellFunction(named: "process_ids", in: script)
+        )
+        let instancePidsFunction = try XCTUnwrap(
+            shellFunction(named: "current_installed_instance_pids", in: script)
+        )
+        let verificationFunction = try XCTUnwrap(
+            shellFunction(named: "verify_hud_window", in: script)
+        )
+        let fixture = try makeInstalledBundleFixture()
+        let stubs = try makeProcessInspectionStubs(processes: [
+            (pid: "4242", uid: "501", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+        ])
         let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyHUDLogTests")
         defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
         let fakeLog = temporaryDirectory.appendingPathComponent("fake-log.sh")
@@ -2157,9 +2538,20 @@ final class BuildAndRunScriptTests: XCTestCase {
             LOG_BIN=\(shellQuote(fakeLog.path))
             FAKE_HUD_MESSAGE=\(shellQuote(message))
             export FAKE_HUD_MESSAGE
+            PS_BIN=\(shellQuote(stubs.ps.path))
+            VMMAP_BIN=\(shellQuote(stubs.vmmap.path))
+            CURRENT_USER_UID=501
+            APP_NAME=TinyBuddy
+            INSTALLED_APP=\(shellQuote(fixture.app.path))
             APP_RUNTIME_TIMEOUT=0
+            \(canonicalPathFunction)
+            \(kernelPathFunction)
+            \(executablePathFunction)
+            \(installedFunction)
+            \(processIDsFunction)
+            \(instancePidsFunction)
             \(verificationFunction)
-            verify_hud_window 4242
+            verify_hud_window \(shellQuote(fixture.executable))
             """)
         }
 
@@ -2170,6 +2562,83 @@ final class BuildAndRunScriptTests: XCTestCase {
         let exactHUD = try run(message: "HUD ready identifier=TinyBuddy.HUDWindow width=284 height=520")
         XCTAssertEqual(exactHUD.exitCode, 0)
         XCTAssertTrue(exactHUD.standardOutput.contains("pid=4242 width=284 height=520"))
+    }
+
+    func testHUDVerificationFollowsResidencyHandoverToTheReplacementInstance() throws {
+        let script = try buildAndRunScript()
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
+        )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let executablePathFunction = try XCTUnwrap(
+            shellFunction(named: "process_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
+        let processIDsFunction = try XCTUnwrap(
+            shellFunction(named: "process_ids", in: script)
+        )
+        let instancePidsFunction = try XCTUnwrap(
+            shellFunction(named: "current_installed_instance_pids", in: script)
+        )
+        let verificationFunction = try XCTUnwrap(
+            shellFunction(named: "verify_hud_window", in: script)
+        )
+        let fixture = try makeInstalledBundleFixture()
+        let stubs = try makeProcessInspectionStubs(processes: [
+            (pid: "201", uid: "501", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+            (pid: "202", uid: "501", comm: "Contents/MacOS/TinyBuddy", executable: fixture.executable),
+        ])
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyHUDHandoverTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let fakeLog = temporaryDirectory.appendingPathComponent("fake-log.sh")
+        try writeExecutable("""
+        #!/bin/bash
+        case " $* " in
+          *"processIdentifier == $FAKE_PID AND"*)
+            echo "TinyBuddy[$FAKE_PID:4242] [local.tinybuddy:HUD] HUD ready identifier=TinyBuddy.HUDWindow width=284 height=520"
+            ;;
+        esac
+        """, to: fakeLog)
+
+        func run(publishingPID: String, rejected: String = "") throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
+            try runBash("""
+            set -euo pipefail
+            LOG_BIN=\(shellQuote(fakeLog.path))
+            FAKE_PID=\(shellQuote(publishingPID))
+            export FAKE_PID
+            PS_BIN=\(shellQuote(stubs.ps.path))
+            VMMAP_BIN=\(shellQuote(stubs.vmmap.path))
+            CURRENT_USER_UID=501
+            APP_NAME=TinyBuddy
+            INSTALLED_APP=\(shellQuote(fixture.app.path))
+            APP_RUNTIME_TIMEOUT=0
+            \(canonicalPathFunction)
+            \(kernelPathFunction)
+            \(executablePathFunction)
+            \(installedFunction)
+            \(processIDsFunction)
+            \(instancePidsFunction)
+            \(verificationFunction)
+            verify_hud_window \(shellQuote(fixture.executable)) \(shellQuote(rejected))
+            """)
+        }
+
+        // The launched instance hands residency over to the launchd job and
+        // exits; the replacement instance is the one that serves the HUD.
+        let replacement = try run(publishingPID: "202")
+        XCTAssertEqual(replacement.exitCode, 0, replacement.standardError)
+        XCTAssertTrue(replacement.standardOutput.contains("pid=202 width=284 height=520"))
+
+        let unrelatedProcess = try run(publishingPID: "999")
+        XCTAssertEqual(unrelatedProcess.exitCode, 1)
+        XCTAssertTrue(unrelatedProcess.standardError.contains("did not publish exact HUD-ready telemetry"))
+
+        let rejectedInstances = try run(publishingPID: "202", rejected: "201 202")
+        XCTAssertEqual(rejectedInstances.exitCode, 1)
     }
 
     func testFindWidgetExtensionRejectsDuplicateExtensions() throws {
