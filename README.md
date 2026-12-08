@@ -121,10 +121,22 @@ its inputs have not changed:
 ./script/build_and_run.sh release-install
 ```
 
+On macOS 15 or later the supported local path is the `signed` mode, because
+profile-free `local` and `unsigned` builds are refused there. It needs matching
+App and Widget development profiles in the active Xcode account:
+
+```bash
+TINYBUDDY_SIGNING_MODE=signed ./script/build_and_run.sh release-install
+```
+
 A successful `release-install` still verifies the current build, installed
 bundle, fresh app/HUD process, preserved unique Widget registration, App Group snapshot,
 exact HUD and Widget snapshot-consumption telemetry, and repository
-authorization recovery. It does not replace the test stage in
+authorization recovery. An existing install keeps its bundle identifiers, App
+Group container and shared data, saved Git authorizations, and Widget
+registration; nothing is reset. A failed activation rolls back to the previous
+installed app before the script reports the failing stage. It does not replace
+the test stage in
 `release-acceptance`.
 
 Verify the installed signed app from a fresh process state:
@@ -164,6 +176,13 @@ snapshot writer:
   launchd after `ThrottleInterval`. A bounded restart guard (3 launches inside
   5 minutes) halts a crash loop and records `blocked` instead of looping
   forever. See `TinyBuddyResidentAgentPolicy` for the exit-status mapping.
+- **Install and handover.** Replacing an install stops the instance that owns
+  the canonical bundle, exchanges the app at that path, and relaunches the
+  installed binary so LaunchServices does not rebuild the embedded Widget
+  record. A launch that did not come from the agent hands residency to the job
+  and exits, so the instance serving the HUD can start a few seconds after the
+  launched one; release verification follows the installed instances that are
+  running rather than pinning the first process id.
 - **Sleep semantics.** Residency never requests an idle-sleep assertion and does
   not keep the Mac awake. After wake or foreground activation the app
   republishes real state; the local-day boundary is re-checked on wake and at
@@ -241,7 +260,7 @@ notarization, or public release workflow.
 
 The release script's macOS runtime dependency boundary is Bash 3.2 plus Xcode,
 SwiftPM, `codesign`, `security`, `sw_vers`, `pluginkit`, `launchctl`, `log`, `xcrun`, `plutil`,
-`PlistBuddy`, `ditto`, `open`, `pgrep`/`pkill`, `ps`, `find`, `stat`, `shasum`,
+`PlistBuddy`, `ditto`, `open`, `pgrep`/`pkill`, `ps`, `vmmap`, `find`, `stat`, `shasum`,
 `perl` with the system `Fcntl` module, `awk`, `grep`, and `tail` from the
 system toolchain. HUD and Widget success
 telemetry contains only schema, revision, and local day identifiers.

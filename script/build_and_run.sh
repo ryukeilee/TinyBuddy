@@ -1127,11 +1127,14 @@ canonical_filesystem_path() {
 }
 
 # The executable a running process actually runs, from the kernel's own
-# proc_pidpath answer (vmmap prints it as `Path:`), not `ps -o comm`, which is
-# derived from argv[0] and can be spoofed. Exactly one Path line is required:
-# an ambiguous or missing answer is refused. Only an absolute existing path is
-# accepted.
-process_executable_path() {
+# proc_pidpath answer (vmmap prints it as `Path:`), not `ps -o comm`, which
+# reports the program string the process was started with: an app started by its
+# embedded LaunchAgent reports the bundle-relative `Contents/MacOS/TinyBuddy`
+# there, not the installed absolute path. Exactly one Path line is required: an
+# ambiguous or missing answer is refused. Only an absolute path is accepted;
+# existence is not required, because installation and termination decisions must
+# still identify a process whose file was already exchanged.
+process_kernel_executable_path() {
   local pid="$1"
   local executable=""
 
@@ -1145,6 +1148,15 @@ process_executable_path() {
     /*) ;;
     *) return 1 ;;
   esac
+  printf '%s\n' "$executable"
+}
+
+# The same kernel answer restricted to a path that still exists, for callers
+# that read the file itself (hashing, residency evidence).
+process_executable_path() {
+  local executable=""
+
+  executable="$(process_kernel_executable_path "$1")" || return 1
   [ -e "$executable" ] || return 1
   printf '%s\n' "$executable"
 }
@@ -1696,9 +1708,17 @@ verify_installed_matches_build() {
   fi
 }
 
+# Pids of `$process_name` running from the installed layout, identified by the
+# kernel's proc_pidpath answer. `ps -o comm=` only pre-filters candidates when
+# both the uid and the trailing executable name match, because the embedded
+# resident LaunchAgent starts the app with the bundle-relative program
+# `Contents/MacOS/TinyBuddy`: a suffix match on `comm` alone can never see the
+# instance that owns the installation.
 process_ids() {
   local process_name="$1"
   local expected_suffix
+  local pid
+  local executable
 
   case "$process_name" in
     "$APP_NAME")
@@ -1714,27 +1734,27 @@ process_ids() {
   esac
 
   "$PS_BIN" -axo pid=,uid=,comm= 2>/dev/null \
-    | /usr/bin/awk -v expectedSuffix="$expected_suffix" -v expectedUID="$CURRENT_USER_UID" '
-        {
-          pid = $1
-          uid = $2
-          $1 = ""
-          $2 = ""
-          sub(/^[[:space:]]+/, "", $0)
-          if (length($0) >= length(expectedSuffix) &&
-              substr($0, length($0) - length(expectedSuffix) + 1) == expectedSuffix &&
-              uid == expectedUID &&
-              pid ~ /^[0-9]+$/) {
-            printf "%s ", pid
-          }
+    | /usr/bin/awk -v base="$process_name" -v expectedUID="$CURRENT_USER_UID" '
+        $1 ~ /^[0-9]+$/ &&
+        $2 == expectedUID &&
+        substr($0, length($0) - length(base) + 1) == base {
+          print $1
         }
-      '
+      ' \
+    | while IFS= read -r pid; do
+        executable="$(process_kernel_executable_path "$pid" 2>/dev/null || true)"
+        case "$executable" in
+          *"$expected_suffix") printf '%s ' "$pid" ;;
+        esac
+      done
 }
 
 process_matches_release_contract() {
   local pid="$1"
   local process_name="$2"
   local expected_suffix
+  local uid
+  local executable
 
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   case "$process_name" in
@@ -1749,20 +1769,14 @@ process_matches_release_contract() {
       ;;
   esac
 
-  "$PS_BIN" -p "$pid" -o uid=,comm= 2>/dev/null \
-    | /usr/bin/awk -v expectedSuffix="$expected_suffix" -v expectedUID="$CURRENT_USER_UID" '
-        {
-          uid = $1
-          $1 = ""
-          sub(/^[[:space:]]+/, "", $0)
-          if (uid == expectedUID &&
-              length($0) >= length(expectedSuffix) &&
-              substr($0, length($0) - length(expectedSuffix) + 1) == expectedSuffix) {
-            matched = 1
-          }
-        }
-        END { exit matched ? 0 : 1 }
-      '
+  uid="$("$PS_BIN" -p "$pid" -o uid= 2>/dev/null \
+    | /usr/bin/awk 'NF { print $1; exit }')"
+  [ "$uid" = "$CURRENT_USER_UID" ] || return 1
+  executable="$(process_kernel_executable_path "$pid" 2>/dev/null || true)"
+  case "$executable" in
+    *"$expected_suffix") return 0 ;;
+  esac
+  return 1
 }
 
 verify_running_bundle_process() {
@@ -1777,8 +1791,7 @@ verify_running_bundle_process() {
     echo "$process_name process is no longer alive under the expected user and bundle path: pid=$pid" >&2
     return 1
   fi
-  executable_path="$("$PS_BIN" -p "$pid" -o comm= 2>/dev/null || true)"
-  executable_path="${executable_path#"${executable_path%%[![:space:]]*}"}"
+  executable_path="$(process_executable_path "$pid" 2>/dev/null || true)"
   if [ "$executable_path" != "$expected_executable" ] || [ ! -f "$executable_path" ]; then
     echo "$process_name process executable changed before final verification: pid=$pid executable=${executable_path:-missing}" >&2
     return 1
@@ -1862,8 +1875,7 @@ wait_for_running_bundle_process() {
           ;;
       esac
 
-      executable_path="$(/bin/ps -p "$pid" -o comm= 2>/dev/null || true)"
-      executable_path="${executable_path#"${executable_path%%[![:space:]]*}"}"
+      executable_path="$(process_executable_path "$pid" 2>/dev/null || true)"
       if [ "$executable_path" != "$expected_executable" ] || [ ! -f "$executable_path" ]; then
         continue
       fi
@@ -1885,38 +1897,75 @@ wait_for_running_bundle_process() {
   echo "timed out waiting for running $process_name from $expected_executable with sha256=$expected_hash" >&2
   pids="$(process_ids "$process_name")" || return $?
   for pid in $pids; do
-    executable_path="$(/bin/ps -p "$pid" -o comm= 2>/dev/null || true)"
-    echo "observed $process_name pid=$pid executable=$executable_path" >&2
+    executable_path="$(process_kernel_executable_path "$pid" 2>/dev/null || true)"
+    echo "observed $process_name pid=$pid executable=${executable_path:-unknown}" >&2
   done
   return 1
 }
 
+# Every currently running instance of the installed app, excluding the pids
+# that existed before this activation. Activation cannot pin one process id: an
+# installed app that was not started by its resident LaunchAgent hands residency
+# over to the launchd job and exits, so the instance that ends up serving the
+# HUD can appear a few seconds after the launched one.
+current_installed_instance_pids() {
+  local expected_executable="$1"
+  local rejected_pids="${2:-}"
+  local pid
+  local executable_path
+  local pids
+
+  pids="$(process_ids "$APP_NAME")" || return $?
+  for pid in $pids; do
+    case " $rejected_pids " in
+      *" $pid "*)
+        continue
+        ;;
+    esac
+    executable_path="$(process_executable_path "$pid" 2>/dev/null || true)"
+    if [ "$executable_path" = "$expected_executable" ]; then
+      printf '%s ' "$pid"
+    fi
+  done
+  return 0
+}
+
 verify_hud_window() {
-  local app_pid="$1"
+  local app_executable="${1:-}"
+  local rejected_pids="${2:-}"
   local deadline
   local message="HUD ready identifier=TinyBuddy.HUDWindow width=284 height=520"
+  local pid
+  local pids
   local predicate
 
-  case "$app_pid" in ''|*[!0-9]*) echo "invalid HUD process identity" >&2; return 2 ;; esac
-  predicate="processIdentifier == $app_pid AND subsystem == \"local.tinybuddy\" AND category == \"HUD\" AND eventMessage CONTAINS \"$message\""
+  case "$app_executable" in
+    /*) ;;
+    *) echo "invalid HUD executable identity" >&2; return 2 ;;
+  esac
   deadline=$((SECONDS + APP_RUNTIME_TIMEOUT))
   while [ "$SECONDS" -le "$deadline" ]; do
-    if "$LOG_BIN" show \
-      --last "${APP_RUNTIME_TIMEOUT}s" \
-      --style compact \
-      --predicate "$predicate" 2>/dev/null \
-      | /usr/bin/grep -F "$message" >/dev/null
-    then
-      echo "verified HUD window telemetry: pid=$app_pid width=284 height=520"
-      return 0
-    fi
+    pids="$(current_installed_instance_pids "$app_executable" "$rejected_pids")" || return $?
+    for pid in $pids; do
+      case "$pid" in ''|*[!0-9]*) echo "invalid HUD process identity" >&2; return 2 ;; esac
+      predicate="processIdentifier == $pid AND subsystem == \"local.tinybuddy\" AND category == \"HUD\" AND eventMessage CONTAINS \"$message\""
+      if "$LOG_BIN" show \
+        --last "${APP_RUNTIME_TIMEOUT}s" \
+        --style compact \
+        --predicate "$predicate" 2>/dev/null \
+        | /usr/bin/grep -F "$message" >/dev/null
+      then
+        echo "verified HUD window telemetry: pid=$pid width=284 height=520"
+        return 0
+      fi
+    done
     if [ "$SECONDS" -ge "$deadline" ]; then
       break
     fi
     sleep 1
   done
 
-  echo "installed app did not publish exact HUD-ready telemetry: pid=$app_pid" >&2
+  echo "installed app did not publish exact HUD-ready telemetry: executable=$app_executable" >&2
   return 1
 }
 
@@ -2040,15 +2089,21 @@ verify_widget_snapshot_consumption() {
 }
 
 verify_hud_snapshot_consumption() {
-  local app_pid="$1"
-  local schema="$2"
-  local revision="$3"
-  local snapshot_day="$4"
+  local app_executable="${1:-}"
+  local rejected_pids="${2:-}"
+  local schema="$3"
+  local revision="$4"
+  local snapshot_day="$5"
   local deadline
   local message
+  local pid
+  local pids
   local predicate
 
-  case "$app_pid" in ''|*[!0-9]*) echo "invalid HUD process identity" >&2; return 2 ;; esac
+  case "$app_executable" in
+    /*) ;;
+    *) echo "invalid HUD executable identity" >&2; return 2 ;;
+  esac
   case "$schema" in ''|*[!0-9]*) echo "invalid HUD snapshot schema" >&2; return 2 ;; esac
   case "$revision" in ''|*[!0-9]*) echo "invalid HUD snapshot revision" >&2; return 2 ;; esac
   case "$snapshot_day" in
@@ -2057,26 +2112,30 @@ verify_hud_snapshot_consumption() {
   esac
 
   message="HUD consumed schema=$schema revision=$revision day=$snapshot_day"
-  predicate="processIdentifier == $app_pid AND subsystem == \"local.tinybuddy\" AND category == \"SharedSnapshot\" AND eventMessage CONTAINS \"$message\""
   deadline=$((SECONDS + APP_RUNTIME_TIMEOUT))
   while [ "$SECONDS" -le "$deadline" ]; do
-    if "$LOG_BIN" show \
-      --last "$((APP_RUNTIME_TIMEOUT + SANDBOX_RECOVERY_TIMEOUT))s" \
-      --info \
-      --style compact \
-      --predicate "$predicate" 2>/dev/null \
-      | /usr/bin/grep -F "$message" >/dev/null
-    then
-      echo "verified HUD shared snapshot consumption: pid=$app_pid schema=$schema revision=$revision day=$snapshot_day"
-      return 0
-    fi
+    pids="$(current_installed_instance_pids "$app_executable" "$rejected_pids")" || return $?
+    for pid in $pids; do
+      case "$pid" in ''|*[!0-9]*) echo "invalid HUD process identity" >&2; return 2 ;; esac
+      predicate="processIdentifier == $pid AND subsystem == \"local.tinybuddy\" AND category == \"SharedSnapshot\" AND eventMessage CONTAINS \"$message\""
+      if "$LOG_BIN" show \
+        --last "$((APP_RUNTIME_TIMEOUT + SANDBOX_RECOVERY_TIMEOUT))s" \
+        --info \
+        --style compact \
+        --predicate "$predicate" 2>/dev/null \
+        | /usr/bin/grep -F "$message" >/dev/null
+      then
+        echo "verified HUD shared snapshot consumption: pid=$pid schema=$schema revision=$revision day=$snapshot_day"
+        return 0
+      fi
+    done
     if [ "$SECONDS" -ge "$deadline" ]; then
       break
     fi
     sleep 1
   done
 
-  echo "HUD did not log consumption of the committed shared snapshot: pid=$app_pid schema=$schema revision=$revision day=$snapshot_day" >&2
+  echo "HUD did not log consumption of the committed shared snapshot: executable=$app_executable schema=$schema revision=$revision day=$snapshot_day" >&2
   return 1
 }
 
@@ -3055,7 +3114,7 @@ verify_release_app() {
   RELEASE_REFRESH_WIDGET_RELOADED=""
   launch_installed_release_app || return $?
   wait_for_running_bundle_process "$APP_NAME" "$app_executable" "$rejected_app_pids" "$APP_RUNTIME_TIMEOUT" || return $?
-  verify_hud_window "$RELEASE_VERIFIED_APP_PID" || return $?
+  verify_hud_window "$app_executable" "$rejected_app_pids" || return $?
   wait_for_running_bundle_process "$WIDGET_EXTENSION_NAME" "$widget_executable" "$rejected_widget_pids" "$WIDGET_RUNTIME_TIMEOUT" || return $?
   verify_installed_sandbox_bookmark_recovery \
     "$saved_record_count" \
@@ -3066,7 +3125,8 @@ verify_release_app() {
     "${RELEASE_AUTHORIZATION_RECORD_IDENTITY_BEFORE:-unverified}" || return $?
   verify_shared_snapshot_contract || return $?
   verify_hud_snapshot_consumption \
-    "$RELEASE_VERIFIED_APP_PID" \
+    "$app_executable" \
+    "$rejected_app_pids" \
     "$RELEASE_SNAPSHOT_SCHEMA" \
     "$RELEASE_SNAPSHOT_REVISION" \
     "$RELEASE_SNAPSHOT_DAY" || return $?
@@ -3081,6 +3141,11 @@ verify_release_app() {
     "$RELEASE_SNAPSHOT_REVISION" \
     "$RELEASE_SNAPSHOT_DAY" \
     "$RELEASE_REFRESH_WIDGET_CONTENT_CHANGED" || return $?
+  wait_for_running_bundle_process \
+    "$APP_NAME" \
+    "$app_executable" \
+    "$rejected_app_pids" \
+    "$APP_RUNTIME_TIMEOUT" || return $?
   verify_running_bundle_process \
     "$RELEASE_VERIFIED_APP_PID" \
     "$APP_NAME" \
