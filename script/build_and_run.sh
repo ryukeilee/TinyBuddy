@@ -1708,61 +1708,136 @@ verify_installed_matches_build() {
   fi
 }
 
-# Pids of `$process_name` running from the installed layout, identified by the
+# True when `$pid_executable` is the executable of `$process_name` inside the
+# configured installed app. Discovery is anchored to the installed bundle: an
+# identical build layout elsewhere (DerivedData, another install directory) is
+# a different installation and must never be signalled or verified.
+process_runs_from_installed_bundle() {
+  local executable="$1"
+  local process_name="$2"
+  local canonical_installed
+  local canonical_executable
+
+  [ -n "$INSTALLED_APP" ] || return 1
+  [ -n "$executable" ] || return 1
+  canonical_installed="$(canonical_filesystem_path "$INSTALLED_APP")"
+  canonical_executable="$(canonical_filesystem_path "$executable")"
+  [ -n "$canonical_installed" ] && [ -n "$canonical_executable" ] || return 1
+  case "$process_name" in
+    "$APP_NAME")
+      [ "$canonical_executable" = "$canonical_installed/Contents/MacOS/$APP_NAME" ]
+      ;;
+    "$WIDGET_EXTENSION_NAME")
+      case "$canonical_executable" in
+        "$canonical_installed"/Contents/*"/$WIDGET_EXTENSION_NAME.appex/Contents/MacOS/$WIDGET_EXTENSION_NAME")
+          return 0
+          ;;
+      esac
+      return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Whether a discovered candidate still exists for this user with the expected
+# program name. A live candidate whose kernel executable path cannot be read is
+# an unknown identity, not an absent process.
+process_candidate_still_present() {
+  local pid="$1"
+  local process_name="$2"
+
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  "$PS_BIN" -p "$pid" -o uid=,stat=,comm= 2>/dev/null \
+    | /usr/bin/awk -v base="$process_name" -v expectedUID="$CURRENT_USER_UID" '
+        NF {
+          uid = $1
+          state = $2
+          sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", $0)
+          if (uid == expectedUID &&
+              state !~ /^Z/ &&
+              substr($0, length($0) - length(base) + 1) == base) {
+            matched = 1
+          }
+        }
+        END { exit matched ? 0 : 1 }'
+}
+
+# Pids of `$process_name` running from the installed bundle, identified by the
 # kernel's proc_pidpath answer. `ps -o comm=` only pre-filters candidates when
 # both the uid and the trailing executable name match, because the embedded
 # resident LaunchAgent starts the app with the bundle-relative program
 # `Contents/MacOS/TinyBuddy`: a suffix match on `comm` alone can never see the
-# instance that owns the installation.
+# instance that owns the installation. A candidate whose identity cannot be
+# established fails closed instead of passing as "not ours".
 process_ids() {
   local process_name="$1"
-  local expected_suffix
   local pid
   local executable
+  local attempt
 
   case "$process_name" in
-    "$APP_NAME")
-      expected_suffix="/$APP_NAME.app/Contents/MacOS/$APP_NAME"
-      ;;
-    "$WIDGET_EXTENSION_NAME")
-      expected_suffix="/$WIDGET_EXTENSION_NAME.appex/Contents/MacOS/$WIDGET_EXTENSION_NAME"
+    "$APP_NAME"|"$WIDGET_EXTENSION_NAME")
       ;;
     *)
       echo "unsupported TinyBuddy release process name: $process_name" >&2
       return 2
       ;;
   esac
+  if [ -z "$INSTALLED_APP" ]; then
+    echo "release process discovery requires the installed app path" >&2
+    return 2
+  fi
 
-  "$PS_BIN" -axo pid=,uid=,comm= 2>/dev/null \
+  "$PS_BIN" -axo pid=,uid=,stat=,comm= 2>/dev/null \
     | /usr/bin/awk -v base="$process_name" -v expectedUID="$CURRENT_USER_UID" '
-        $1 ~ /^[0-9]+$/ &&
-        $2 == expectedUID &&
-        substr($0, length($0) - length(base) + 1) == base {
-          print $1
+        {
+          pid = $1
+          uid = $2
+          state = $3
+          sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", $0)
+          if (pid ~ /^[0-9]+$/ &&
+              uid == expectedUID &&
+              state !~ /^Z/ &&
+              substr($0, length($0) - length(base) + 1) == base) {
+            print pid
+          }
         }
       ' \
     | while IFS= read -r pid; do
-        executable="$(process_kernel_executable_path "$pid" 2>/dev/null || true)"
-        case "$executable" in
-          *"$expected_suffix") printf '%s ' "$pid" ;;
-        esac
+        executable=""
+        # `vmmap` also fails for a process that is already exiting, so retry
+        # before deciding that a still-running candidate has no identity.
+        for attempt in 1 2 3 4 5; do
+          if executable="$(process_kernel_executable_path "$pid" 2>/dev/null)"; then
+            break
+          fi
+          executable=""
+          sleep 0.1
+        done
+        if [ -z "$executable" ]; then
+          if process_candidate_still_present "$pid" "$process_name"; then
+            echo "cannot establish the kernel executable path of $process_name pid=$pid" >&2
+            return 3
+          fi
+          continue
+        fi
+        if process_runs_from_installed_bundle "$executable" "$process_name"; then
+          printf '%s ' "$pid"
+        fi
       done
 }
 
 process_matches_release_contract() {
   local pid="$1"
   local process_name="$2"
-  local expected_suffix
   local uid
   local executable
 
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   case "$process_name" in
-    "$APP_NAME")
-      expected_suffix="/$APP_NAME.app/Contents/MacOS/$APP_NAME"
-      ;;
-    "$WIDGET_EXTENSION_NAME")
-      expected_suffix="/$WIDGET_EXTENSION_NAME.appex/Contents/MacOS/$WIDGET_EXTENSION_NAME"
+    "$APP_NAME"|"$WIDGET_EXTENSION_NAME")
       ;;
     *)
       return 1
@@ -1773,10 +1848,7 @@ process_matches_release_contract() {
     | /usr/bin/awk 'NF { print $1; exit }')"
   [ "$uid" = "$CURRENT_USER_UID" ] || return 1
   executable="$(process_kernel_executable_path "$pid" 2>/dev/null || true)"
-  case "$executable" in
-    *"$expected_suffix") return 0 ;;
-  esac
-  return 1
+  process_runs_from_installed_bundle "$executable" "$process_name"
 }
 
 verify_running_bundle_process() {

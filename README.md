@@ -145,8 +145,10 @@ Verify the installed signed app from a fresh process state:
 ./script/build_and_run.sh release-verify
 ```
 
-`release-verify` stops only current-user processes whose executable paths match
-the TinyBuddy app or extension bundle contract, rejects stale transaction
+`release-verify` stops only current-user processes whose kernel-reported
+executable resolves inside the installed bundle (a build or second install
+elsewhere is never signalled, and a live process whose identity cannot be
+established fails closed), rejects stale transaction
 residue, launch items (including custom filenames whose contents reference
 TinyBuddy), and missing, stale, or duplicate PlugInKit records without mutating
 an existing installation. It requires the only remaining record and both
