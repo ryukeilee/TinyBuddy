@@ -1882,12 +1882,26 @@ wait_for_process_exit() {
   local timeout="$2"
   local deadline=$((SECONDS + timeout))
   local pids
+  local status
 
   while [ "$SECONDS" -lt "$deadline" ]; do
-    pids="$(process_ids "$process_name")" || return $?
-    if [ -z "$pids" ]; then
-      return 0
-    fi
+    status=0
+    pids="$(process_ids "$process_name")" || status=$?
+    case "$status" in
+      0)
+        if [ -z "$pids" ]; then
+          return 0
+        fi
+        ;;
+      3)
+        # A process that is shutting down can stay visible after `vmmap` stops
+        # resolving it. Waiting is allowed to keep watching until its own
+        # deadline; only signalling has to refuse an unknown identity.
+        ;;
+      *)
+        return "$status"
+        ;;
+    esac
     sleep 1
   done
 
@@ -1936,10 +1950,23 @@ wait_for_running_bundle_process() {
   local executable_path
   local executable_hash
   local pids
+  local status
 
   expected_hash="$(LC_ALL=C /usr/bin/shasum -a 256 "$expected_executable" | /usr/bin/awk '{print $1}')" || return $?
   while [ "$SECONDS" -lt "$deadline" ]; do
-    pids="$(process_ids "$process_name")" || return $?
+    status=0
+    pids="$(process_ids "$process_name")" || status=$?
+    case "$status" in
+      0) ;;
+      3)
+        # An identity that is momentarily unreadable must not pass as a fresh
+        # instance, so keep polling instead of accepting or aborting.
+        pids=""
+        ;;
+      *)
+        return "$status"
+        ;;
+    esac
     for pid in $pids; do
       case " $rejected_pids " in
         *" $pid "*)
@@ -1986,8 +2013,21 @@ current_installed_instance_pids() {
   local pid
   local executable_path
   local pids
+  local status
 
-  pids="$(process_ids "$APP_NAME")" || return $?
+  status=0
+  pids="$(process_ids "$APP_NAME")" || status=$?
+  case "$status" in
+    0) ;;
+    3)
+      # Unreadable identity is never a match; the caller's own deadline decides
+      # whether the wait fails.
+      pids=""
+      ;;
+    *)
+      return "$status"
+      ;;
+  esac
   for pid in $pids; do
     case " $rejected_pids " in
       *" $pid "*)

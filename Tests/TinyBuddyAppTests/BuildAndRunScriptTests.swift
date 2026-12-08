@@ -2141,6 +2141,96 @@ final class BuildAndRunScriptTests: XCTestCase {
         XCTAssertEqual(result.standardOutput, "", result.standardError)
     }
 
+    func testAbandonedExitWaitToleratesATransitionalUnreadableIdentity() throws {
+        // A process that is shutting down can stay visible for a moment after
+        // `vmmap` stops resolving it. Waiting has to keep watching until its own
+        // deadline instead of failing on the unknown identity.
+        let script = try buildAndRunScript()
+        let canonicalPathFunction = try XCTUnwrap(
+            shellFunction(named: "canonical_filesystem_path", in: script)
+        )
+        let kernelPathFunction = try XCTUnwrap(
+            shellFunction(named: "process_kernel_executable_path", in: script)
+        )
+        let installedFunction = try XCTUnwrap(
+            shellFunction(named: "process_runs_from_installed_bundle", in: script)
+        )
+        let presentFunction = try XCTUnwrap(
+            shellFunction(named: "process_candidate_still_present", in: script)
+        )
+        let processIDsFunction = try XCTUnwrap(
+            shellFunction(named: "process_ids", in: script)
+        )
+        let waitFunction = try XCTUnwrap(
+            shellFunction(named: "wait_for_process_exit", in: script)
+        )
+        let fixture = try makeInstalledBundleFixture()
+        let temporaryDirectory = try makeTemporaryDirectory(named: "TinyBuddyExitWaitTests")
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        let counter = temporaryDirectory.appendingPathComponent("polls")
+        let fakePS = temporaryDirectory.appendingPathComponent("fake-ps.sh")
+        try writeExecutable("""
+        #!/bin/bash
+        case "${1:-}" in
+          -axo)
+            count=$(cat \(shellQuote(counter.path)) 2>/dev/null || printf '0')
+            count=$((count + 1))
+            printf '%s' "$count" >\(shellQuote(counter.path))
+            if [ "$count" -le "$VISIBLE_POLLS" ]; then
+              printf '  401 501 S Contents/MacOS/TinyBuddy\\n'
+            fi
+            ;;
+          -p)
+            case "${2:-}" in
+              401) printf '501 S Contents/MacOS/TinyBuddy\\n' ;;
+              *) exit 1 ;;
+            esac
+            ;;
+          *)
+            exit 64
+            ;;
+        esac
+        """, to: fakePS)
+        let fakeVmmap = temporaryDirectory.appendingPathComponent("fake-vmmap.sh")
+        try writeExecutable("#!/bin/bash\nexit 1\n", to: fakeVmmap)
+
+        func run(visiblePolls: String, timeout: String) throws -> (exitCode: Int32, standardOutput: String, standardError: String) {
+            try? FileManager.default.removeItem(at: counter)
+            return try runBash("""
+            set -euo pipefail
+            PS_BIN=\(shellQuote(fakePS.path))
+            VMMAP_BIN=\(shellQuote(fakeVmmap.path))
+            VISIBLE_POLLS=\(shellQuote(visiblePolls))
+            export VISIBLE_POLLS
+            CURRENT_USER_UID=501
+            APP_NAME=TinyBuddy
+            INSTALLED_APP=\(shellQuote(fixture.app.path))
+            \(canonicalPathFunction)
+            \(kernelPathFunction)
+            \(installedFunction)
+            \(presentFunction)
+            \(processIDsFunction)
+            \(waitFunction)
+            wait_for_process_exit TinyBuddy \(shellQuote(timeout))
+            """)
+        }
+
+        let disappears = try run(visiblePolls: "1", timeout: "5")
+        XCTAssertEqual(disappears.exitCode, 0, disappears.standardError)
+
+        // The wait keeps polling an unreadable identity until its own deadline
+        // instead of failing on the first unknown read.
+        let neverDisappears = try run(visiblePolls: "999", timeout: "2")
+        XCTAssertEqual(neverDisappears.exitCode, 1, neverDisappears.standardError)
+        XCTAssertTrue(
+            neverDisappears.standardError.contains("timed out waiting for TinyBuddy to exit"),
+            neverDisappears.standardError
+        )
+        // Case one is what proves the retry: its only visible poll has an
+        // unreadable identity, so a fail-closed wait would have reported
+        // failure instead of the clean exit it returns.
+    }
+
     private func processIdsPrelude(
         script: String,
         fixture: (app: URL, executable: String, widgetExecutable: String),
