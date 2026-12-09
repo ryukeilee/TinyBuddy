@@ -199,6 +199,10 @@ public final class TinyBuddyInstanceCoordinator {
                 if let window = NSApp.windows.first(where: { w in
                     w.identifier?.rawValue == "TinyBuddy.HUDWindow"
                 }) {
+                    // A background-launched primary keeps its HUD ordered
+                    // out and transparent; a secondary wake is an explicit
+                    // user launch, so restore presentation before showing.
+                    TinyBuddyHUDPresentationGate.shared.restoreCriticalState()
                     if window.isMiniaturized {
                         window.deminiaturize(nil)
                     }

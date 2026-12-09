@@ -2553,7 +2553,23 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
             throw CancellationError()
         }
         try process.run()
-        standardInputPipe.fileHandleForWriting.write(try Data(contentsOf: scriptURL))
+        do {
+            try Self.writeRefreshScriptData(
+                Data(contentsOf: scriptURL),
+                to: standardInputPipe.fileHandleForWriting
+            )
+        } catch {
+            // The script exited (or never read) before consuming its stdin:
+            // a closed pipe is a reported script-execution failure for this
+            // refresh, never a fatal SIGPIPE for the app process.
+            try? standardInputPipe.fileHandleForWriting.close()
+            process.terminate()
+            if processExited.wait(timeout: .now() + 2) == .timedOut {
+                Darwin.kill(process.processIdentifier, SIGKILL)
+                processExited.wait()
+            }
+            throw error
+        }
         try standardInputPipe.fileHandleForWriting.close()
         let didTimeOut = processExited.wait(timeout: .now() + 120) == .timedOut
         if didTimeOut {
@@ -2604,6 +2620,13 @@ final class GitActivityRefreshCoordinator: @unchecked Sendable {
 
     static func scriptProcessArguments() -> [String] {
         ["-s"]
+    }
+
+    /// Feeds the refresh script to `bash -s`. Throwing (instead of the
+    /// non-throwing `FileHandle.write`) turns a closed stdin pipe into an
+    /// ordinary error the caller reports as a failed refresh.
+    static func writeRefreshScriptData(_ data: Data, to standardInput: FileHandle) throws {
+        try standardInput.write(contentsOf: data)
     }
 
     private static func resolvedUserHomeDirectoryPath() -> String {

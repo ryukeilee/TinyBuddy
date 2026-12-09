@@ -40,7 +40,6 @@ targets:
         CFBundleVersion: "1"
         LSMinimumSystemVersion: "14.0"
         LSMultipleInstancesProhibited: true
-        LSUIElement: true
         NSPrincipalClass: NSApplication
     entitlements:
       path: Resources/TinyBuddyApp/TinyBuddy.entitlements
