@@ -40,7 +40,7 @@ private enum TinyBuddyStartupClock {
 }
 
 @MainActor
-private final class TinyBuddyHUDPresentationGate {
+final class TinyBuddyHUDPresentationGate {
     static let shared = TinyBuddyHUDPresentationGate()
 
     private weak var window: NSWindow?
@@ -49,9 +49,17 @@ private final class TinyBuddyHUDPresentationGate {
     private var visibleReadyHandler: (@MainActor () -> Void)?
 
     func attach(_ window: NSWindow) {
-        guard self.window !== window else { return }
-        self.window = window
+        if self.window !== window {
+            self.window = window
+        }
         window.alphaValue = hasRestoredCriticalState ? 1 : 0
+        // Until presentation is explicitly restored the window stays
+        // ordered out, not merely transparent: a background launch must
+        // not present (or be treated as having a visible window), while a
+        // Dock click can still order the same window back in.
+        if !hasRestoredCriticalState {
+            window.orderOut(nil)
+        }
     }
 
     func installVisibleReadyHandler(_ handler: @escaping @MainActor () -> Void) {
@@ -66,6 +74,7 @@ private final class TinyBuddyHUDPresentationGate {
         hasRestoredCriticalState = true
         guard let window else { return }
         window.alphaValue = 1
+        window.orderFront(nil)
         publishTinyBuddyHUDReadyWhenVisible(window)
     }
 
@@ -229,6 +238,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminationSignalSource: DispatchSourceSignal?
     private var isPerformingReset = false
     private var hasFinishedCriticalStartup = false
+    /// Whether this launch may present the HUD window on its own. False for
+    /// background (agent) launches; the window then stays hidden until the
+    /// user opens it from the Dock. See `TinyBuddyLaunchPresentationPolicy`.
+    private var shouldPresentHUDOnLaunch = false
+    /// Set when presentation was explicitly requested after launch (Dock
+    /// click / reopen / authorization flow), so the post-merge reveal can
+    /// still restore a background-launched window once startup state lands.
+    private var hasRequestedHUDPresentation = false
     private var hasCompletedStartupProjectIdentityMerge = false
     private var hasObservedVisibleHUD = false
     private var hasScheduledPostHUDStartup = false
@@ -576,6 +593,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the default disposition and let a retained DispatchSource deliver
         // the event safely on the main queue instead.
         signal(SIGTERM, SIG_IGN)
+        // A write to a closed pipe (for example the refresh script's stdin
+        // after the script exited early) must surface as an ordinary
+        // write error, never as a fatal SIGPIPE that launchd then revives —
+        // which is what popped the HUD window open at the day rollover.
+        signal(SIGPIPE, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler {
             MainActor.assumeIsolated {
@@ -592,8 +614,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// single app process alive so the Widget always has today's committed
     /// snapshot. Three things happen here, in order:
     ///
-    /// 1. Hold the App Nap / automatic-termination assertions. Without them an
-    ///    accessory app's day-boundary timer can be coalesced by the system and
+    /// 1. Hold the App Nap / automatic-termination assertions. Without them a
+    ///    background app's day-boundary timer can be coalesced by the system and
     ///    the rollover lands minutes (or hours) late while the HUD is hidden.
     /// 2. Record the launch in `tinybuddy.residency.v1` and apply the restart
     ///    guard. The guard is evaluated before any expensive startup work so a
@@ -675,13 +697,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Darwin.exit(0)
         }
 
+        // Decide presentation from the launch source before residency
+        // rewrites the record: a launchd agent launch (login, crash or
+        // midnight restart) stays hidden in the Dock, a user launch (Dock,
+        // Finder, `open`, or a directly executed binary) presents, and only
+        // the first agent instance after a user handover presents because the
+        // user just asked for the window.
+        let launchSource = TinyBuddyResidentAgentPolicy.launchSource(
+            xpcServiceName: ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]
+        )
+        let previousResidencyRecord = TinyBuddyResidencyRecordStore().loadRecord()
+        shouldPresentHUDOnLaunch = TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch(
+            launchSource: launchSource,
+            previousLastHandoverAt: previousResidencyRecord?.lastHandoverAt,
+            previousLaunchTimestamps: previousResidencyRecord?.recentLaunchTimestamps ?? [],
+            now: Date()
+        )
         startResidentDataSource()
         installTerminationSignalHandlers()
         TinyBuddyHUDPresentationGate.shared.installVisibleReadyHandler { [weak self] in
             self?.hudDidBecomeReady()
         }
         beginStartupProjectIdentityAutoMerge()
-        NSApp.setActivationPolicy(.accessory)
+        // A regular Dock app: running means a Dock icon the user can click
+        // to open the window, and no menu-bar item. Background launches
+        // still stay hidden via the presentation policy above.
+        NSApp.setActivationPolicy(.regular)
         HUDWindowPositionController.shared.start()
         registerAuthorizationCommandObservers()
         registerSettingsChangeObserver()
@@ -795,7 +836,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard hasFinishedCriticalStartup,
               hasCompletedStartupProjectIdentityMerge,
               !isPerformingReset,
-              resetRecoveryError == nil else {
+              resetRecoveryError == nil,
+              // A background launch must never present on its own; only an
+              // explicit user request after launch (Dock click) may.
+              shouldPresentHUDOnLaunch || hasRequestedHUDPresentation else {
             return
         }
         TinyBuddyHUDPresentationGate.shared.restoreCriticalState()
@@ -803,7 +847,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func schedulePostHUDStartupIfReady() {
         guard hasFinishedCriticalStartup,
-              hasObservedVisibleHUD,
+              // A hidden background launch never observes a visible HUD, but
+              // its deferred services (Git refresh, Widget reload) must
+              // still start promptly instead of waiting out the fallback.
+              hasObservedVisibleHUD || !shouldPresentHUDOnLaunch,
               hasCompletedStartupProjectIdentityMerge,
               !hasScheduledPostHUDStartup,
               !hasStartedDeferredStartupServices,
@@ -1720,7 +1767,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let window = application.windows.first(where: {
             $0.identifier == tinyBuddyHUDWindowIdentifier
         }) else {
+            // No live HUD window (SwiftUI discarded the closed one):
+            // returning true from `applicationShouldHandleReopen` lets
+            // AppKit/SwiftUI create a fresh WindowGroup window, whose
+            // configuration re-attaches it to the presentation gate.
             return
+        }
+
+        if shouldPresent {
+            hasRequestedHUDPresentation = true
+            // A background-launched window is ordered out and transparent
+            // until presentation is restored; restore it here once the
+            // startup merge has landed, otherwise the post-merge reveal
+            // above restores it via `hasRequestedHUDPresentation`.
+            if hasCompletedStartupProjectIdentityMerge {
+                TinyBuddyHUDPresentationGate.shared.restoreCriticalState()
+            }
         }
 
         if shouldPresent, window.isMiniaturized {
@@ -1778,6 +1840,11 @@ struct WindowConfigurator: NSViewRepresentable {
         let isFirstConfiguration = window.identifier != tinyBuddyHUDWindowIdentifier
         window.title = "TinyBuddy"
         window.identifier = tinyBuddyHUDWindowIdentifier
+        // Closing the HUD must not destroy it: with the window kept alive
+        // (but closed), a Dock click can order the very same window back
+        // in from `applicationShouldHandleReopen` while the app stays
+        // resident. Quit still quits via Cmd+Q / the app menu.
+        window.isReleasedWhenClosed = false
         window.level = .floating
         window.isOpaque = false
         window.backgroundColor = .clear

@@ -202,7 +202,7 @@ final class LifecycleStateHandoffTests: XCTestCase {
         XCTAssertTrue(presentationRestore.contains("TinyBuddyHUDPresentationGate.shared.restoreCriticalState()"))
 
         let presentationGate = try methodBlock(
-            named: "private final class TinyBuddyHUDPresentationGate",
+            named: "final class TinyBuddyHUDPresentationGate",
             next: "@MainActor\nprivate func publishTinyBuddyHUDReadyWhenVisible",
             in: source
         )
