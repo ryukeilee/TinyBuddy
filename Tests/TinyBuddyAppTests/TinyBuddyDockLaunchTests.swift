@@ -30,7 +30,8 @@ final class TinyBuddyDockLaunchTests: XCTestCase {
     func testBackgroundLaunchPresentationIsGatedByThePolicy() throws {
         let app = try appSource()
         XCTAssertTrue(app.contains("TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch("))
-        XCTAssertTrue(app.contains("previousLastHandoverAt: TinyBuddyResidencyRecordStore().loadRecord()?.lastHandoverAt"))
+        XCTAssertTrue(app.contains("previousLastHandoverAt: previousResidencyRecord?.lastHandoverAt"))
+        XCTAssertTrue(app.contains("previousLaunchTimestamps: previousResidencyRecord?.recentLaunchTimestamps ?? []"))
 
         let reveal = try methodBlock(
             named: "private func revealHUDWhenStartupStateIsRestored()",

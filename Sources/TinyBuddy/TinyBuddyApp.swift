@@ -699,15 +699,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Decide presentation from the launch source before residency
         // rewrites the record: a launchd agent launch (login, crash or
-        // midnight restart) stays hidden in the Dock, a LaunchServices
-        // launch presents, and the agent successor of a user handover
-        // presents because the user just asked for the window.
+        // midnight restart) stays hidden in the Dock, a user launch (Dock,
+        // Finder, `open`, or a directly executed binary) presents, and only
+        // the first agent instance after a user handover presents because the
+        // user just asked for the window.
         let launchSource = TinyBuddyResidentAgentPolicy.launchSource(
             xpcServiceName: ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]
         )
+        let previousResidencyRecord = TinyBuddyResidencyRecordStore().loadRecord()
         shouldPresentHUDOnLaunch = TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch(
             launchSource: launchSource,
-            previousLastHandoverAt: TinyBuddyResidencyRecordStore().loadRecord()?.lastHandoverAt,
+            previousLastHandoverAt: previousResidencyRecord?.lastHandoverAt,
+            previousLaunchTimestamps: previousResidencyRecord?.recentLaunchTimestamps ?? [],
             now: Date()
         )
         startResidentDataSource()

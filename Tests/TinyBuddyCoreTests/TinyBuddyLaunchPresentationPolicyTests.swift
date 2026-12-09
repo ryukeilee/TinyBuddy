@@ -82,18 +82,58 @@ final class TinyBuddyLaunchPresentationPolicyTests: XCTestCase {
         )
     }
 
-    func testUnknownLaunchNeverPresents() {
+    func testAgentRestartAfterTheHandoverSuccessorStartedStaysHidden() {
+        // The handover successor crashed within the presentation window; this
+        // agent restart is its relaunch, not the user's launch, so it must not
+        // present. The successor's own recorded launch proves the stamp was
+        // already consumed.
+        let stamp = now.addingTimeInterval(-30)
         XCTAssertFalse(
+            TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch(
+                launchSource: .agent,
+                previousLastHandoverAt: stamp,
+                previousLaunchTimestamps: [
+                    now.addingTimeInterval(-120),
+                    now.addingTimeInterval(-29)
+                ],
+                now: now
+            )
+        )
+    }
+
+    func testFirstAgentLaunchAfterHandoverIgnoresEarlierLaunchTimestamps() {
+        // The predecessor that recorded the stamp launched before it, so only
+        // launches at or after the stamp can disqualify the successor.
+        let stamp = now.addingTimeInterval(-5)
+        XCTAssertTrue(
+            TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch(
+                launchSource: .agent,
+                previousLastHandoverAt: stamp,
+                previousLaunchTimestamps: [
+                    now.addingTimeInterval(-3_600),
+                    now.addingTimeInterval(-6)
+                ],
+                now: now
+            )
+        )
+    }
+
+    func testUnknownLaunchPresentsBecauseItIsNeverALaunchdSpawn() {
+        // A launchd job spawn always carries its label, so an empty service
+        // name means a directly executed binary (development, benchmark or
+        // release verification) and must keep its window.
+        XCTAssertTrue(
             TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch(
                 launchSource: .unknown,
                 previousLastHandoverAt: nil,
                 now: now
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch(
                 launchSource: .unknown,
                 previousLastHandoverAt: now,
+                previousLaunchTimestamps: [now],
                 now: now
             )
         )
@@ -124,7 +164,7 @@ final class TinyBuddyLaunchPresentationPolicyTests: XCTestCase {
                 now: now
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             TinyBuddyLaunchPresentationPolicy.shouldPresentOnLaunch(
                 xpcServiceName: nil,
                 previousLastHandoverAt: nil,
